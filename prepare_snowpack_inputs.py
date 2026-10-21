@@ -10,8 +10,8 @@ Build SNOWPACK sea-ice column inputs on an ocean model grid (NEMO eORCA1 / MOM6 
 
 Inputs
   - regridded JRA55-do from regrid_jra55do.py: <atm_dir>/<var>_JRA55do_on_<model>_<year>.nc
-  - daily ice output (Data/Ocean/<model>/..._1d_icemod_<year>-<year>.nc) for the heat flux
-  - sea-ice restart (Data/Restarts/<model>_restart_<YYYYMMDD>T<hhmmss>.nc) for the initial state
+  - daily ice output (<ocean_model>/..._<year>-<year>.nc) for the heat flux
+  - sea-ice restart (<model>_restart_<YYYYMMDD>T<hhmmss>.nc) for the initial state
 
 Forcing (SMET fields; one row per 3-h JRA55-do instantaneous time stamp)
   TA       tas [K] (10 m)
@@ -44,7 +44,7 @@ Initial condition (.sno, layers listed bottom -> top)
   io.ini) are needed for SNOWPACK's brine (Richards) solver to start reliably.
 
 Example
-  python prepare_snowpack_inputs.py --model eORCA1 --years 1970
+  python prepare_snowpack_inputs.py --model eORCA1 --years 1970 --snowpack /data/users/william.gregory.ext/snowpack_global/snowpack
   runs/eORCA1/run_all.sh 1970-12-31T21:00 8
   # if some columns fail (thick, near-melting summer ice), regenerate them with a lower cap:
   python prepare_snowpack_inputs.py --model eORCA1 --years 1970 \\
@@ -75,7 +75,12 @@ import netCDF4
 import numpy as np
 import xarray as xr
 
-from regrid_jra55do import MODELS, ROOT
+from regrid_jra55do import MODELS, ROOT, model_file
+
+if hasattr(xr, "coders"):
+    CFTIME_KW = dict(decode_times=xr.coders.CFDatetimeCoder(use_cftime=True))
+else:
+    CFTIME_KW = dict(use_cftime=True)
 
 NODATA = -999.0
 DT_JRA = 10800.0           # JRA55-do 3-hourly interval [s]
@@ -170,13 +175,15 @@ class SIS2:
 RESTART_READERS = {"eORCA1": SI3, "OM4": SIS2}
 
 
-def restart_date(path, override):
+def restart_date(path, override, default=None):
     if override:
         return cftime.DatetimeGregorian(*map(int, re.split(r"[-T:]", override)[:4]))
     m = re.search(r"_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})", os.path.basename(path))
-    if not m:
-        sys.exit(f"Cannot read a date from {path}; pass --start YYYY-MM-DDTHH")
-    return cftime.DatetimeGregorian(*map(int, m.groups()))
+    if m:
+        return cftime.DatetimeGregorian(*map(int, m.groups()))
+    if default is not None:
+        return default
+    sys.exit(f"Cannot read a date from {path}; pass --start YYYY-MM-DDTHH")
 
 
 # ============================================================================
@@ -305,8 +312,7 @@ def daily_heat_flux(model_cfg, years, jj, ii, mode, min_sic):
     """{(y, m, d): flux[ncell]} from the daily ice output (per unit ice area, + = into ice)."""
     out = {}
     for y in years:
-        with xr.open_dataset(model_cfg["ice"].format(year=y),
-                             decode_times=xr.coders.CFDatetimeCoder(use_cftime=True)) as d:
+        with xr.open_dataset(model_file(model_cfg, "ice", y), **CFTIME_KW) as d:
             tdim = d["siconc"].dims[0]
             tname = "time_counter" if "time_counter" in d.coords else tdim
             if mode == "thermo":
@@ -616,9 +622,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True, choices=sorted(MODELS))
     p.add_argument("--years", required=True, type=int, nargs="+", help="forcing years (consecutive)")
-    p.add_argument("--restart", help="default: Data/Restarts/<model>_restart_<first year>0101T000000.nc")
+    p.add_argument("--restart", help="default: the 'restart' path in MODELS for the first year")
     p.add_argument("--start", help="override ProfileDate, e.g. 1970-01-01T00")
-    p.add_argument("--atm-dir", help="default: Data/Atm/regridded_<model>")
+    p.add_argument("--atm-dir", help="default: Data/Atm/<model>")
     p.add_argument("--out-dir", help="default: runs/<model>")
     p.add_argument("--itd", choices=["mean", "categories"], default="mean")
     p.add_argument("--n-ice-layers", type=int, default=10)
@@ -654,8 +660,7 @@ def main():
     cfg = dict(MODELS[a.model])
     if a.ice_file:
         cfg["ice"] = a.ice_file
-    restart = a.restart or os.path.join(ROOT, f"Data/Restarts/{a.model}_restart_{years[0]}0101T000000.nc")
-    atm_dir = a.atm_dir or os.path.join(ROOT, f"Data/Atm/regridded_{a.model}")
+    atm_dir = a.atm_dir or os.path.join(ROOT, f"Data/Atm/{a.model}")
     if a.continue_from and not a.out_dir:
         a.out_dir = re.sub(r"_\d{4}$", "", os.path.abspath(a.continue_from).rstrip("/")) + f"_{years[0]}"
     out_dir = os.path.abspath(a.out_dir or os.path.join(ROOT, "runs", a.model))
@@ -689,6 +694,7 @@ def main():
               f"{os.path.abspath(a.continue_from)}, ProfileDate {pdate_str}")
     else:
         prev = None
+        restart = a.restart or model_file(cfg, "restart", years[0])
         jj, ii, pdate, st = select_from_restart(a, cfg, restart, lat2d, years, cell_list)
         pdate_str = pdate.strftime("%Y-%m-%dT%H:%M")
         print(f"{a.model}: {jj.size} cells, ProfileDate {pdate_str}, restart {os.path.basename(restart)}")
@@ -749,11 +755,11 @@ def main():
 def select_from_restart(a, cfg, restart, lat2d, years, cell_list):
     """Cells with ice in the restart (plus sanity checks) -> (jj, ii, ProfileDate)."""
     st = RESTART_READERS[a.model].read(restart)
-    pdate = restart_date(restart, a.start)
+    pdate = restart_date(restart, a.start, None if a.restart else cftime.DatetimeGregorian(years[0], 1, 1))
     A = st["a"].sum(axis=0)
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
         hbar = np.where(A > 0, st["hi_per_area"].sum(axis=0) / A, 0.0)
-    with xr.open_dataset(cfg["ice"].format(year=years[0])) as d:
+    with xr.open_dataset(model_file(cfg, "ice", years[0])) as d:
         ocean = np.isfinite(d["siconc"].isel({d["siconc"].dims[0]: 0}).values)
     # sanity: ocean cell (per the ice output) with physical restart values
     sel = ocean & (A >= a.min_conc) & (A <= 1.01) & (hbar >= a.min_thick) & (hbar <= 20.0)

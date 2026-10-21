@@ -20,9 +20,11 @@ each retained row. Time values/units are carried over from JRA55-do, so
 instantaneous (3hrPt) and 3-h mean (3hr) variables keep their own time stamps.
 
 Example:
-    python regrid_jra55do.py --model eORCA1 --years 1970 \
-        --jra-dir Data/Atm --out-dir Data/Atm/eORCA1 \
-        --jra-mask Data/Atm/sftof_input4MIPs_atmosphericState_OMIP_MRI-JRA55-do-1-5-0_gr.nc
+    python regrid_jra55do.py --model eORCA1 --years 1970 --out-dir Data/Atm/eORCA1 \
+        --jra-mask Data/misc/sftof_input4MIPs_atmosphericState_OMIP_MRI-JRA55-do-1-6-0_gr.nc
+
+    python regrid_jra55do.py --model OM4 --years 1970 --out-dir Data/Atm/OM4 \
+        --jra-mask Data/misc/sftof_input4MIPs_atmosphericState_OMIP_MRI-JRA55-do-1-6-0_gr.nc
 """
 
 import argparse
@@ -35,22 +37,63 @@ import cftime
 import netCDF4
 import numpy as np
 import xarray as xr
+from datetime import datetime
+import tarfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+
+def hours_since_1958(date, pad=8):
+    """Hours since 1958-01-01 00:00:00, as a zero-padded string.
+
+    `date` can be a datetime or a string like '1970-01-01 00:00:00'.
+    """
+    REF = datetime(1958, 1, 1)
+    if isinstance(date, str):
+        date = datetime.fromisoformat(date)
+    hours = int((date - REF).total_seconds() // 3600)
+    return f"{hours:0{pad}d}"
 
 # Ocean model definitions: grid file + T-point lon/lat names + daily ice output
 MODELS = {
     "eORCA1": dict(
-        grid=os.path.join(ROOT, "Data/Grids/eORCA1_grid.nc"),
+        grid="/data/users/william.gregory.ext/DAMPEn/Input_Data/NEMO-SI3/domain_cfg.nc",
         lon="glamt", lat="gphit",
-        ice=os.path.join(ROOT, "Data/Ocean/eORCA1/eORCA1_1d_icemod_{year}-{year}.nc"),
+        ice="/data/users/william.gregory.ext/eORCA1_JRA55_reference_BHEATdiag/history/eORCA1_1d_icemod_{year}-{year}.nc",
+        restart="/data/users/william.gregory.ext/eORCA1_JRA55_spinup/restart/eORCA1_{hours}_restart_ice.nc",
     ),
     "OM4": dict(
-        grid=os.path.join(ROOT, "Data/Grids/OM4_grid.nc"),
+        grid="/data/users/william.gregory.ext/OM4_1deg_JRA55_spinup/history/ice.static.nc",
         lon="GEOLON", lat="GEOLAT",
-        ice=os.path.join(ROOT, "Data/Ocean/OM4/OM4_1d_icemod_{year}-{year}.nc"),
+        ice="/data/users/william.gregory.ext/OM4_1deg_JRA55_reference_BHEATdiag/history/{year}0101.nc.tar",
+        ice_member="{year}0101.ice_daily.nc",
+        restart="/data/users/william.gregory.ext/OM4_1deg_JRA55_spinup/restart/{year}0101.tar",
+        restart_member="ice_model.res.nc",
     ),
 }
+
+def model_file(cfg, key, year):
+    """Real path of cfg[key] for `year`: fills {year} and {hours} (hours since 1958 at
+    1 Jan of `year`) and, for .tar archives, extracts cfg[key + '_member'] once into
+    <archive dir>/untarred/<archive stem>/ and returns that file."""
+    fill = dict(year=year, hours=hours_since_1958(datetime(year, 1, 1)))
+    path = cfg[key].format(**fill)
+    if not path.endswith(".tar"):
+        return path
+    member = cfg.get(key + "_member")
+    if member is None:
+        sys.exit(f"{path} is a tar archive; set '{key}_member' in MODELS")
+    member = member.format(**fill)
+    outdir = os.path.join(os.path.dirname(path), "untarred", os.path.basename(path).split(".")[0])
+    target = os.path.join(outdir, member)
+    if not os.path.exists(target):
+        os.makedirs(outdir, exist_ok=True)
+        with tarfile.open(path) as tf:
+            m = next((x for x in tf.getmembers() if os.path.basename(x.name) == member), None)
+            if m is None:
+                sys.exit(f"{member} not found in {path}")
+            m.name = member                      # drop any ./ or subdirectory prefix
+            tf.extract(m, outdir)
+    return target
 
 # JRA55-do variables needed by SNOWPACK
 # 3hrPt (instantaneous): tas huss uas vas psl ; 3hr (means): rsds rlds prra prsn
@@ -224,6 +267,7 @@ def regrid_var(var, year, jra_dir, out_dir, model, ocean_lon, ocean_lat,
     try:
         for f in files:
             with xr.open_dataset(f, decode_times=False) as ds:
+                ds = ds.drop_isel(time=[0,-1]) #drop time padding
                 latn = coord_name(ds, ["lat", "latitude"])
                 lonn = coord_name(ds, ["lon", "longitude"])
                 src_lat = ds[latn].values.astype(np.float64)
@@ -289,7 +333,7 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True, choices=sorted(MODELS))
     p.add_argument("--years", required=True, type=int, nargs="+")
-    p.add_argument("--jra-dir", default=os.path.join(ROOT, "Data/Atm"))
+    p.add_argument("--jra-dir", default="/data/users/william.gregory.ext/DAMPEn/FORCING/JRA/padded")
     p.add_argument("--out-dir", default=None,
                    help="default: <jra-dir>/regridded_<model>")
     p.add_argument("--vars", nargs="+", default=DEFAULT_VARS)
@@ -317,7 +361,7 @@ def main():
                      if a.jra_mask else "")
 
     for year in a.years:
-        ice_file = cfg["ice"].format(year=year)
+        ice_file = model_file(cfg, "ice", year)
         mask = load_selection_mask(ice_file, a.mask, a.min_siconc, ocean_lon.shape)
         rows = np.nonzero(mask.any(axis=1))[0]
         mask_rows = mask[rows]
