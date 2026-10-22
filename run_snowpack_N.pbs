@@ -1,0 +1,26 @@
+#!/bin/bash
+#PBS -N snowpack_eORCA1_1970_N
+#PBS -o logs/snowpack_eORCA1_1970_N.log
+#PBS -j oe
+#PBS -M william.gregory@ucl.ac.uk
+#PBS -m ae
+#PBS -q collab
+##PBS -P jodap
+#PBS -l select=1:ncpus=128:mem=200gb
+#PBS -l walltime=03:00:00
+
+set -e
+# conda isn't initialised in batch shells: source it explicitly (adjust the path to your install)
+source /common/metoffice/miniconda3/etc/profile.d/conda.sh
+conda activate dampen
+
+# the SNOWPACK build for this machine (+ its libraries); .bashrc isn't read by PBS jobs
+SNOWPACK=/data/users/william.gregory.ext/snowpack_global/snowpack/bin/snowpack
+export LD_LIBRARY_PATH=$(dirname $SNOWPACK)/../lib:$LD_LIBRARY_PATH
+export OMP_NUM_THREADS=1          # one thread per worker process
+
+cd /data/users/william.gregory.ext/snowpack_global
+echo "started: $(date) on $(hostname)"
+python -u run_snow_on_ice.py --model eORCA1 --years 1970 --update-days 1 --hemisphere N \
+    --workers 120 --snowpack $SNOWPACK --work-dir ${TMPDIR:-/tmp}/work --out-dir runs/eORCA1_snow_N
+echo "finished: $(date)"

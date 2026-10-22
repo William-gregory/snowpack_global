@@ -1,0 +1,808 @@
+#!/usr/bin/env python
+"""
+SNOWPACK as a snow model on host-model sea ice (no SNOWPACK sea-ice module).
+
+Each column is a standard SNOWPACK snow pack on top of an ice "slab": soil layers made of
+95 % ice (in the pores of a 2 % matrix) with the host model's ice thickness, whose base is
+held at the sea-water freezing temperature. SNOWPACK computes the heat conduction through
+ice and snow and evolves the snow (settling, metamorphism, melt, density, conductivity).
+The host model decides where and when there is ice, and how thick it is:
+
+  * the run is cut into segments of --update-days days; at the start of every segment the
+    slab is rebuilt with the host's daily sithick, keeping SNOWPACK's snow layers as they are
+    (the slab temperature profile is carried over, rescaled to the new thickness);
+  * when the host concentration drops below --min-conc the column ends (its snow is
+    discarded); when the host refreezes it starts again from the host state (slab of
+    sithick, snow of sisnthick unless --init-snow none);
+  * if a segment fails, the column restarts from the host state at the next segment.
+
+Ice-base temperature: the daily host field 'sitempbot' if the ice files contain it
+(K or degC), otherwise -1.8 degC.
+
+Outputs (compatible with collect_snowpack_outputs.py):
+  <out_dir>/output/<cell>_snow.smet|.pro   SNOWPACK output joined over all segments
+                                           (no rows while the host has no ice)
+  <out_dir>/output/<cell>_final.sno        state at the end of the period (for --continue-from)
+  <out_dir>/columns.csv, logs/run_status.txt, logs/column_stats.csv, logs/<cell>.log
+
+Example
+  python run_snow_on_ice.py --model eORCA1 --years 1970 --update-days 7 --workers 120
+  python run_snow_on_ice.py --model eORCA1 --years 1971 --continue-from runs/eORCA1_snow --workers 120
+  python collect_snowpack_outputs.py runs/eORCA1_snow --out snow_eORCA1_1970.nc \\
+      --vars snow_thickness ice_thickness snow_density snow_conductivity HS_mod TSS_mod
+"""
+
+import argparse
+import csv
+import datetime as dt
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time as _time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from types import SimpleNamespace
+
+import numpy as np
+import xarray as xr
+
+from regrid_jra55do import MODELS, ROOT, model_file
+from prepare_snowpack_inputs import DT_JRA, NODATA, CFTIME_KW, build_forcing, find_snowpack
+
+T_FREEZE_DEFAULT = -1.8            # degC, ice-base temperature when there is no sitempbot
+RHO_ICE, K_ICE, K_SNOW = 917.0, 2.1, 0.3
+SLAB_ICE, SLAB_AIR, SLAB_SOIL = 0.95, 0.03, 0.02   # slab volume fractions (ice in a soil matrix)
+SLAB_DZ, SLAB_MIN_LAYERS, SLAB_MAX_LAYERS = 0.10, 3, 20
+ELEM_DZ = 0.02
+SNOW_RHO, SNOW_LAYER_DZ, MIN_SNOW = 330.0, 0.05, 0.005
+HELD_MAX = 3.0                     # kg m-2: most snowfall SNOWPACK can hold back (2 cm x ~150 kg m-3)
+OVERHEAT_C = 0.5                   # surface warmer than this = slab has run out of ice to melt
+# The slab's soil matrix is given a tiny density: SNOWPACK adds a "wind pumping" conductivity to
+# soil (hard-coded SnLaws::wind_pump_soil) proportional to the matrix density, which made the top
+# of bare slabs conduct up to ~100 W m-1 K-1. Its heat capacity is scaled to keep rho*c.
+RHO_SLAB_MATRIX, C_ICE = 1.0, 2100.0
+RCND_I = 2.034396                  # NEMO phycst rcnd_i [W m-1 K-1]
+K_MIN_SI3 = 0.10                   # SI3 zkimin
+DEFAULT_K_MODEL = {"eORCA1": "si3_p07", "OM4": "sis2"}
+
+
+def k_ice_snowpack(t_k):
+    """SNOWPACK's pure-ice conductivity, SnLaws::conductivity_ice [W m-1 K-1]."""
+    return 0.4685 + 488.19 / t_k
+
+
+def host_k(model, t_c, sal, ki):
+    """Host-model sea-ice conductivity at temperature t_c [degC] and bulk salinity sal [g/kg]."""
+    if model == "sis2":                              # SIS2: constant ICE_CONDUCTIVITY
+        return ki
+    tt = min(-1e-10, t_c)
+    if model == "si3_p07":                           # SI3 ln_cndi_P07 (Pringle et al. 2007)
+        k = RCND_I + 0.09 * sal / tt - 0.011 * t_c
+    elif model == "si3_u64":                         # SI3 ln_cndi_U64 (Untersteiner 1964)
+        k = RCND_I + 0.117 * sal / tt
+    else:
+        raise ValueError(model)
+    return max(k, K_MIN_SI3)
+
+FIELDS = ["TA", "RH", "VW", "DW", "ISWR", "ILWR", "PSUM", "PSUM_PH", "P", "TSG"]
+FMT = " ".join(["%s", "%.2f", "%.3f", "%.2f", "%.0f", "%.1f", "%.1f", "%.4f", "%.3f", "%.0f", "%.2f"])
+SNO_FIELDS = ("timestamp Layer_Thick T Vol_Frac_I Vol_Frac_W Vol_Frac_V Vol_Frac_S Rho_S Conduc_S "
+              "HeatCapac_S rg rb dd sp mk mass_hoar ne CDot metamo").split()
+OLD_DATE = "1900-01-01T00:00"      # deposition date of slab layers (must not be younger than snow)
+
+INI = """\
+; SNOWPACK snow on host sea ice, written by run_snow_on_ice.py
+; per-column/segment values come from run_snow_on_ice.py via environment variables
+[GENERAL]
+BUFFER_SIZE = {buffer}               ; days of forcing read per launch (segment + margin)
+BUFF_BEFORE = 1.5
+
+[INPUT]
+COORDSYS = UPS
+COORDPARAM = ${{env:HEMI}}
+TIME_ZONE = 0
+METEO = SMET
+METEOPATH = {inp}
+METEOFILE1 = ${{env:CELL}}.smet
+SNOW = SMET
+SNOWPATH = {state}
+SNOWFILE1 = ${{env:CELL}}
+
+[OUTPUT]
+COORDSYS = UPS
+COORDPARAM = ${{env:HEMI}}
+TIME_ZONE = 0
+METEOPATH = {work}
+SNOWPATH = {work}
+EXPERIMENT = seg
+METEO = SMET
+SNOW = SMET
+WRITE_PROCESSED_METEO = FALSE
+TS_WRITE = TRUE
+TS_FORMAT = SMET
+TS_START = 0.0
+TS_DAYS_BETWEEN = 0.125
+PROF_WRITE = TRUE
+PROF_FORMAT = PRO
+AGGREGATE_PRF = FALSE
+PROF_START = 0.0
+PROF_DAYS_BETWEEN = 1.0
+FIRST_BACKUP = 999999
+BACKUP_DAYS_BETWEEN = 999999
+AVGSUM_TIME_SERIES = TRUE
+CUMSUM_MASS = FALSE
+PRECIP_RATES = TRUE
+OUT_CANOPY = FALSE
+OUT_HAZ = FALSE
+OUT_SOILEB = FALSE
+OUT_HEAT = TRUE
+OUT_T = TRUE
+OUT_LW = TRUE
+OUT_SW = TRUE
+OUT_MASS = TRUE
+OUT_METEO = TRUE
+OUT_STAB = FALSE
+
+[SNOWPACK]
+CALCULATION_STEP_LENGTH = 15
+ROUGHNESS_LENGTH = 0.002
+HEIGHT_OF_METEO_VALUES = 10      ; JRA55-do tas/huss are 10 m values
+HEIGHT_OF_WIND_VALUE = 10
+ENFORCE_MEASURED_SNOW_HEIGHTS = FALSE
+SW_MODE = INCOMING
+ATMOSPHERIC_STABILITY = MO_HOLTSLAG
+CANOPY = FALSE
+MEAS_TSS = FALSE
+CHANGE_BC = FALSE
+THRESH_CHANGE_BC = -1.0
+SNP_SOIL = TRUE                  ; the "soil" is the ice slab
+SOIL_FLUX = FALSE                ; Dirichlet base: TSG (ice-base temperature) from the forcing
+FORCING = ATMOS
+
+[SNOWPACKADVANCED]
+ASSUME_RESPONSIBILITY = AGREE
+VARIANT = DEFAULT
+SOIL_THERMAL_CONDUCTIVITY = RAW  ; slab conductivity = matrix + ice fraction * k_ice(T)
+ADJUST_HEIGHT_OF_METEO_VALUES = FALSE
+ADJUST_HEIGHT_OF_WIND_VALUE = FALSE
+SNOW_EROSION = NONE
+WIND_SCALING_FACTOR = 1.0
+NUMBER_SLOPES = 1
+PERP_TO_SLOPE = FALSE
+ALLOW_ADAPTIVE_TIMESTEPPING = TRUE
+FORCE_RH_WATER = TRUE
+THRESH_RH = 0.5
+THRESH_DTEMP_AIR_SNOW = 3.0
+METAMORPHISM_MODEL = DEFAULT
+NEW_SNOW_GRAIN_SIZE = 0.3
+STRENGTH_MODEL = DEFAULT
+VISCOSITY_MODEL = DEFAULT
+SALTATION_MODEL = SORENSEN
+ALBEDO_AGING = TRUE
+SW_ABSORPTION_SCHEME = MULTI_BAND
+HARDNESS_PARAMETERIZATION = MONTI
+DETECT_GRASS = FALSE
+PLASTIC = FALSE
+JAM = FALSE
+WATER_LAYER = FALSE
+HEIGHT_NEW_ELEM = 0.02
+MINIMUM_L_ELEMENT = 0.0025
+COMBINE_ELEMENTS = TRUE
+ADVECTIVE_HEAT = FALSE
+WATERTRANSPORTMODEL_SNOW = BUCKET
+WATERTRANSPORTMODEL_SOIL = BUCKET
+
+[FILTERS]
+TA::filter1 = min_max
+TA::arg1::min = 200
+TA::arg1::max = 320
+RH::filter1 = min_max
+RH::arg1::soft = true
+RH::arg1::min = 0.05
+RH::arg1::max = 1.0
+ISWR::filter1 = min_max
+ISWR::arg1::soft = true
+ISWR::arg1::min = 0
+ISWR::arg1::max = 1500
+ILWR::filter1 = min_max
+ILWR::arg1::soft = true
+ILWR::arg1::min = 100
+ILWR::arg1::max = 500
+VW::filter1 = min_max
+VW::arg1::soft = true
+VW::arg1::min = 0.0
+VW::arg1::max = 50.0
+PSUM::filter1 = min
+PSUM::arg1::soft = true
+PSUM::arg1::min = 0.0
+
+[INTERPOLATIONS1D]
+MAX_GAP_SIZE = 86400
+PSUM::resample1 = accumulate     ; period must equal CALCULATION_STEP_LENGTH * 60
+PSUM::arg1::period = 900
+PSUM_PH::resample1 = nearest
+PSUM_PH::arg1::extrapolate = true
+DW::resample1 = nearest
+DW::arg1::extrapolate = true
+TSG::resample1 = nearest         ; daily values held constant over each day
+"""
+
+
+# ============================================================================
+# .sno handling
+# ============================================================================
+def slab_layers(hi, t_top, t_base, prev=None, k_target=None):
+    """Slab rows (bottom -> top) as dicts. Temperature: the previous slab profile (list of
+    (relative depth from top 0..1, T)) rescaled to the new thickness, else linear.
+    k_target(T [degC]) -> W m-1 K-1: match the host model's ice conductivity at each layer's
+    temperature by lowering the ice fraction (SNOWPACK's slab k = Conduc_S + ice * k_ice(T)),
+    and keep the layer's volumetric heat capacity unchanged via the matrix heat capacity."""
+    n = int(np.clip(round(hi / SLAB_DZ), SLAB_MIN_LAYERS, SLAB_MAX_LAYERS))
+    dz = hi / n
+    rows = []
+    for k in range(n):                                   # bottom -> top
+        rel = 1.0 - (k + 0.5) / n                        # relative depth below the slab top
+        if prev:
+            d, t = zip(*prev)
+            temp = float(np.interp(rel, d, t))
+            temp += (t_base - prev[-1][1]) * rel          # move the base to the new base temperature
+        else:
+            temp = t_top + (t_base - t_top) * rel
+        temp = min(temp, 273.15)
+        ice, cond = SLAB_ICE, SLAB_SOIL * 2.2
+        if k_target is not None:
+            kt, ki = k_target(temp - 273.15), k_ice_snowpack(min(temp, 273.14))
+            ice = round(min(SLAB_ICE, kt / ki), 6)
+            cond = max(kt - ice * ki, 0.0)
+        # matrix rho*c = ice-like matrix + the heat capacity of any ice removed to match k
+        heat_cap = C_ICE * RHO_ICE * (SLAB_SOIL + SLAB_ICE - ice) / (SLAB_SOIL * RHO_SLAB_MATRIX)
+        rows.append(dict(timestamp=OLD_DATE, Layer_Thick=dz, T=temp,
+                         Vol_Frac_I=ice, Vol_Frac_W=0.0, Vol_Frac_V=round(1.0 - ice - SLAB_SOIL, 6),
+                         Vol_Frac_S=SLAB_SOIL, Rho_S=RHO_SLAB_MATRIX, Conduc_S=cond, HeatCapac_S=heat_cap,
+                         rg=10000.0, rb=0.0, dd=0.0, sp=0.0, mk=0, mass_hoar=0.0,
+                         ne=max(1, math.ceil(dz / ELEM_DZ)), CDot=0.0, metamo=0.0))
+    return rows
+
+
+def snow_layers(hs, t_bottom, t_surf, date):
+    if hs < MIN_SNOW:
+        return []
+    ns = max(1, math.ceil(hs / SNOW_LAYER_DZ))
+    fi = SNOW_RHO / RHO_ICE
+    return [dict(timestamp=date, Layer_Thick=hs / ns, T=min(t_bottom + (t_surf - t_bottom) * (k + 0.5) / ns, 273.0),
+                 Vol_Frac_I=fi, Vol_Frac_W=0.0, Vol_Frac_V=1.0 - fi, Vol_Frac_S=0.0, Rho_S=0.0, Conduc_S=0.0,
+                 HeatCapac_S=0.0, rg=0.5, rb=0.25, dd=0.0, sp=1.0, mk=0, mass_hoar=0.0,
+                 ne=max(1, math.ceil(hs / ns / ELEM_DZ)), CDot=0.0, metamo=0.0) for k in range(ns)]
+
+
+def fmt_row(r, fields):
+    out = []
+    for f in fields:
+        v = r.get(f, 0.0)
+        if f == "timestamp":
+            out.append(str(v))
+        elif f in ("mk", "ne"):
+            out.append(str(int(v)))
+        elif f.startswith("Vol_Frac"):
+            out.append(f"{float(v):.6f}")
+        else:
+            out.append(f"{float(v):.6f}" if f != "T" else f"{float(v):.4f}")
+    return " ".join(out)
+
+
+def write_sno(path, cell, lat, lon, date, slab, snow_rows, snow_fields=None, header=None):
+    """snow_rows: dicts (fresh) or raw strings in snow_fields order (carried over from SNOWPACK)."""
+    fields = snow_fields or SNO_FIELDS
+    if header is None:
+        header = [f"station_id    = {cell}", f"station_name  = {cell}", f"latitude      = {lat:.5f}",
+                  f"longitude     = {lon:.5f}", "altitude      = 0", f"nodata        = {NODATA:.0f}",
+                  "tz            = 0", "HS_Last       = 0", "SlopeAngle    = 0", "SlopeAzi      = 0",
+                  "SoilAlbedo    = 0.60", "BareSoil_z0   = 0.001", "CanopyHeight   = 0",
+                  "CanopyLeafAreaIndex = 0", "CanopyDirectThroughfall = 1",
+                  "ErosionLevel      = 0", "TimeCountDeltaHS  = 0"]
+    header = [h for h in header if not re.match(r"\s*(ProfileDate|nSoilLayerData|nSnowLayerData|fields)\b", h)]
+    # keep the vol. fractions of carried-over rows summing to 1 (they are written at 6 decimals)
+    rows = [fmt_row(r, fields) for r in slab] + [r if isinstance(r, str) else fmt_row(r, fields) for r in snow_rows]
+    with open(path, "w") as fh:
+        fh.write("SMET 1.1 ASCII\n[HEADER]\n" + "\n".join(header) + "\n")
+        fh.write(f"ProfileDate   = {date}\nnSoilLayerData= {len(slab)}\nnSnowLayerData= {len(snow_rows)}\n")
+        fh.write("fields        = " + " ".join(fields) + "\n[DATA]\n" + "\n".join(rows) + "\n")
+
+
+def read_end_state(path):
+    """SNOWPACK output .sno -> (header lines, fields, slab profile [(rel depth, T)], snow rows)."""
+    with open(path) as fh:
+        txt = fh.read()
+    head, data = txt.split("[DATA]")
+    hdr = [l for l in head.split("\n")[2:] if "=" in l]
+    kv = {l.split("=", 1)[0].strip(): l.split("=", 1)[1].strip() for l in hdr}
+    fields = kv["fields"].split()
+    rows = [l for l in data.split("\n") if l.strip()]
+    nsoil = int(float(kv["nSoilLayerData"]))
+    it, iL = fields.index("T"), fields.index("Layer_Thick")
+    soil = [r.split() for r in rows[:nsoil]]
+    thick = np.array([float(r[iL]) for r in soil])[::-1]          # top -> bottom
+    temp = np.array([float(r[it]) for r in soil])[::-1]
+    mid = (np.cumsum(thick) - 0.5 * thick) / max(thick.sum(), 1e-6)
+    prof = list(zip(mid, temp))
+    return hdr, fields, prof, rows[nsoil:]
+
+
+# ============================================================================
+# One column
+# ============================================================================
+def append_output(src, dst, kind, last):
+    """Append SNOWPACK output (smet or pro) to the joined file, skipping times <= last."""
+    if not os.path.exists(src):
+        return last, []
+    with open(src) as fh:
+        head, data = fh.read().split("[DATA]", 1)
+    new = not os.path.exists(dst)
+    out, tss_vals = [], []
+    if kind == "smet":
+        fields = [l for l in head.split("\n") if l.startswith("fields")][0].split("=")[1].split()
+        k = fields.index("TSS_mod") if "TSS_mod" in fields else None   # raw values in degC
+        for l in data.split("\n"):
+            if not l.strip():
+                continue
+            t = l.split()[0][:16]
+            if last and t <= last:
+                continue
+            out.append(l)
+            last = t
+            if k is not None:
+                tss_vals.append(float(l.split()[k]))
+        body = "\n".join(out)
+    else:
+        blocks = data.split("\n0500,")
+        lead, blocks = blocks[0], blocks[1:]
+        if lead.strip().startswith("0500,"):
+            blocks = [lead.strip()[5:]] + blocks
+        keep = []
+        for b in blocks:
+            d = dt.datetime.strptime(b[:19], "%d.%m.%Y %H:%M:%S").strftime("%Y-%m-%dT%H:%M")
+            if last and d <= last:
+                continue
+            keep.append("0500," + b.rstrip("\n"))
+            last = d
+        body = "\n".join(keep)
+    with open(dst, "a") as fh:
+        if new:
+            fh.write(head + "[DATA]\n")
+        if body:
+            fh.write(body + "\n")
+    return last, tss_vals
+
+
+def read_forcing(path):
+    """Column forcing .smet -> (header text incl. [DATA], [(time str, row values as list of str)])."""
+    with open(path) as fh:
+        head, data = fh.read().split("[DATA]", 1)
+    rows = [l.split() for l in data.split("\n") if l.strip()]
+    return head + "[DATA]\n", [(r[0][:16], r) for r in rows]
+
+
+def write_seg_forcing(path, head, rows, t0, t1, held):
+    """Forcing for one segment (t0 - 9 h ... t1 + 6 h). Snow held back by SNOWPACK in the previous
+    segment ('held', kg m-2) is added to the first precipitation step after t0.
+    Returns the snowfall [kg m-2] in (t0, t1]."""
+    ip, iph = FIELDS.index("PSUM") + 1, FIELDS.index("PSUM_PH") + 1
+    lo = (dt.datetime.strptime(t0, "%Y-%m-%dT%H:%M") - dt.timedelta(hours=9)).strftime("%Y-%m-%dT%H:%M")
+    hi = (dt.datetime.strptime(t1, "%Y-%m-%dT%H:%M") + dt.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M")
+    out, snowfall, injected = [], 0.0, held <= 0
+    for t, r in rows:
+        if t < lo or t > hi:
+            continue
+        r = list(r)
+        if t > t0 and t <= t1:
+            psum, ph = max(float(r[ip]), 0.0), min(max(float(r[iph]), 0.0), 1.0)
+            if not injected:
+                rain = psum * ph
+                psum += held
+                r[ip], r[iph] = f"{psum:.4f}", f"{(rain / psum if psum > 0 else ph):.3f}"
+                injected = True
+            snowfall += float(r[ip]) * (1.0 - float(r[iph]))
+        out.append(" ".join(r))
+    with open(path, "w") as fh:
+        fh.write(head + "\n".join(out) + "\n")
+    return snowfall
+
+
+def snow_added(seg_smet, t0, t1):
+    """Snow SNOWPACK added to the snow pack in (t0, t1] [kg m-2], from its MS_Snow output
+    (a rate per hour, written every 3 h)."""
+    if not os.path.exists(seg_smet):
+        return 0.0
+    with open(seg_smet) as fh:
+        head, data = fh.read().split("[DATA]", 1)
+    fields = [l for l in head.split("\n") if l.startswith("fields")][0].split("=")[1].split()
+    if "MS_Snow" not in fields:
+        return 0.0
+    k = fields.index("MS_Snow")
+    tot = 0.0
+    for l in data.split("\n"):
+        p = l.split()
+        if p and t0 < p[0][:16] <= t1 and float(p[k]) > NODATA:
+            tot += float(p[k]) * 3.0
+    return tot
+
+
+def run_column(c):
+    """Run all segments of one column. c: dict built in main()."""
+    cell, out, work_root = c["cell"], c["out_dir"], c["work_root"]
+    work = os.path.join(work_root, cell)
+    os.makedirs(work, exist_ok=True)
+    state_dir = os.path.join(out, "state")
+    ini = os.path.join(work, "io.ini")
+    with open(ini, "w") as fh:                         # forcing is read per segment from <work>
+        fh.write(INI.format(inp=work, state=state_dir, work=work, buffer=c["update_days"] + 3))
+    f_head, f_rows = read_forcing(os.path.join(out, "input", cell + ".smet"))
+    held = 0.0                                         # snowfall SNOWPACK has not yet added (kg m-2)
+    env = dict(os.environ, CELL=cell, HEMI=c["hemi"], **c["libenv"])
+    log = open(os.path.join(out, "logs", f"{cell}.log"), "w")
+    smet_out = os.path.join(out, "output", f"{cell}_snow.smet")
+    pro_out = os.path.join(out, "output", f"{cell}_snow.pro")
+    for p in (smet_out, pro_out):
+        if os.path.exists(p):
+            os.remove(p)
+    seg_smet, seg_pro, seg_sno = (os.path.join(work, f"{cell}_seg.{e}") for e in ("smet", "pro", "sno"))
+    st = dict(segments=0, failures=0, overheat_steps=0, restarts_from_host=0)
+    last_smet = last_pro = None
+    carried = c["carry"]                               # state from --continue-from, or None
+    for (d0, t0, t1, new_period) in c["segments"]:
+        hi = max(c["hi"][d0], c["min_thick"])
+        tb = c["tb"][d0]
+        kt = None
+        if c["k_model"] != "snowpack":
+            sal = float(c["sal"][d0])
+            kt = lambda t_c, s=sal: host_k(c["k_model"], t_c, s, c["ki"])
+        # carry SNOWPACK's own state within an ice period (or from --continue-from at the start);
+        # a new ice period (host refreeze) or a failed segment restarts from the host state
+        use_carry = carried is not None and (not new_period or c["carry_ok"])
+        c["carry_ok"] = False
+        if use_carry:
+            hdr, fields, prof, snow_rows = carried
+            t_top = prof[0][1] if prof else c["ta"][d0]
+            slab = slab_layers(hi, t_top, tb, prof, kt)
+            write_sno(os.path.join(state_dir, cell + ".sno"), cell, c["lat"], c["lon"], t0, slab,
+                      snow_rows, fields, hdr)
+        else:
+            hs = c["hs"][d0] if c["init_snow"] else 0.0
+            hs = hs if np.isfinite(hs) else 0.0
+            t_surf = min(c["ta"][d0], 273.15)
+            t_int = tb + (t_surf - tb) * (hi / K_ICE) / (hi / K_ICE + hs / K_SNOW)
+            write_sno(os.path.join(state_dir, cell + ".sno"), cell, c["lat"], c["lon"], t0,
+                      slab_layers(hi, t_int, tb, k_target=kt), snow_layers(hs, t_int, t_surf, t0))
+            st["restarts_from_host"] += 1
+            held = 0.0
+        for p in (seg_smet, seg_pro, seg_sno):
+            if os.path.exists(p):
+                os.remove(p)
+        snowfall = write_seg_forcing(os.path.join(work, cell + ".smet"), f_head, f_rows, t0, t1, held)
+        r = subprocess.run([c["snowpack"], "-c", ini, "-e", t1], env=env, cwd=work,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log.write(f"=== segment {t0} -> {t1} (exit {r.returncode}, held-back snow in {held:.3f} kg/m2)\n"
+                  f"{r.stdout}\n")
+        st["segments"] += 1
+        # SNOWPACK only adds snowfall once it makes a HEIGHT_NEW_ELEM (2 cm) layer and does not save
+        # the remainder in its .sno: carry it into the next segment (capped at what it can hold back)
+        held = min(max(snowfall - snow_added(seg_smet, t0, t1), 0.0), HELD_MAX)
+        last_smet, tss = append_output(seg_smet, smet_out, "smet", last_smet)
+        last_pro, _ = append_output(seg_pro, pro_out, "pro", last_pro)
+        st["overheat_steps"] += int(sum(v > OVERHEAT_C for v in tss))
+        ok = r.returncode == 0 and "No valid data" not in r.stdout and os.path.exists(seg_sno)
+        if ok:                                          # the end state must be at the segment end
+            with open(seg_sno) as fh:
+                ok = t1 in fh.read().split("[DATA]")[0]
+        if ok:
+            carried = read_end_state(seg_sno)
+        else:
+            st["failures"] += 1
+            carried = None                              # next segment restarts from the host
+            held = 0.0
+    if carried is not None and c["ends_with_ice"]:      # keep the end state for --continue-from
+        with open(seg_sno) as src, open(os.path.join(out, "output", f"{cell}_final.sno"), "w") as fh:
+            fh.write(src.read())
+    shutil.rmtree(work, ignore_errors=True)            # this column's scratch folder only
+    log.close()
+    st["cell"] = cell
+    return st
+
+
+# ============================================================================
+# Scheduling
+# ============================================================================
+def forcing_period(atm_dir, model, years):
+    """First and last 3-hourly stamp of the regridded JRA55-do tas files."""
+    import cftime
+    import netCDF4
+    ts = []
+    for y in years:
+        path = os.path.join(atm_dir, f"tas_JRA55do_on_{model}_{y}.nc")
+        if not os.path.exists(path):
+            sys.exit(f"Missing {path} (run regrid_jra55do.py --model {model} --years {y} first)")
+        with netCDF4.Dataset(path) as nc:
+            tv = nc["time"]
+            t = cftime.num2date(tv[[0, -1]], tv.units, getattr(tv, "calendar", "standard"))
+            ts += [dt.datetime(x.year, x.month, x.day, x.hour, x.minute) for x in t]
+    return min(ts), max(ts)
+
+
+def make_segments(ice, day_start, last_stamp, update_days):
+    """Ice periods (consecutive ice days) cut into segments of update_days.
+    Returns [(day index, start time str, end time str, starts a new ice period)]."""
+    segs, n = [], len(ice)
+    d = 0
+    while d < n:
+        if not ice[d]:
+            d += 1
+            continue
+        e = d
+        while e + 1 < n and ice[e + 1]:
+            e += 1
+        s = d
+        first = True
+        while s <= e:
+            t_end_day = min(s + update_days, e + 1)
+            t1 = day_start[t_end_day] if t_end_day < n else last_stamp
+            segs.append((s, day_start[s], t1, first))
+            first = False
+            s = t_end_day
+        d = e + 1
+    return segs
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--model", required=True, choices=sorted(MODELS))
+    p.add_argument("--years", required=True, type=int, nargs="+")
+    p.add_argument("--update-days", type=int, default=7,
+                   help="restart interval [days]: the slab is rebuilt with the host's ice thickness")
+    p.add_argument("--min-conc", type=float, default=0.15, help="host concentration that counts as ice")
+    p.add_argument("--min-thick", type=float, default=0.05, help="minimum slab thickness [m]")
+    p.add_argument("--init-snow", choices=["host", "none"], default="host",
+                   help="snow at the start of an ice period: host sisnthick, or none")
+    p.add_argument("--ice-k", choices=["auto", "sis2", "si3_p07", "si3_u64", "snowpack"], default="auto",
+                   help="ice-slab conductivity: the host model's formula (auto: sis2 for OM4, si3_p07 "
+                        "for eORCA1), or 'snowpack' (SNOWPACK's pure-ice value, ~2.2 W m-1 K-1)")
+    p.add_argument("--ki", type=float, default=2.03, help="SIS2 ICE_CONDUCTIVITY [W m-1 K-1]")
+    p.add_argument("--ice-salinity", type=float, default=5.0,
+                   help="bulk ice salinity [g/kg] for the SI3 conductivity when the ice files have no "
+                        "'sisali' (default 5 = SI3 rn_sal_gd)")
+    p.add_argument("--atm-dir", help="default: Data/Atm/<model>")
+    p.add_argument("--ice-file", help="override the daily ice output path pattern (may contain {year})")
+    p.add_argument("--out-dir", help="default: runs/<model>_snow")
+    p.add_argument("--continue-from", metavar="RUN_DIR", help="carry the snow over from a previous run")
+    p.add_argument("--hemisphere", choices=["N", "S", "both"], default="both")
+    p.add_argument("--cells", nargs="+", metavar="J,I")
+    p.add_argument("--cells-from", metavar="FILE")
+    p.add_argument("--max-cells", type=int)
+    p.add_argument("--workers", type=int, default=os.cpu_count() or 1)
+    p.add_argument("--snowpack", help="SNOWPACK executable (default: 'snowpack' on PATH, else local build)")
+    p.add_argument("--work-dir", help="scratch for running segments (default: <out_dir>/work; a "
+                                      "node-local disk is faster on clusters)")
+    a = p.parse_args()
+    t_start = _time.time()
+
+    years = sorted(a.years)
+    if years != list(range(years[0], years[-1] + 1)):
+        sys.exit("--years must be consecutive")
+    cfg = dict(MODELS[a.model])
+    if a.ice_file:
+        cfg["ice"] = a.ice_file
+    atm_dir = a.atm_dir or os.path.join(ROOT, f"Data/Atm/{a.model}")
+    out = os.path.abspath(a.out_dir or os.path.join(ROOT, "runs", f"{a.model}_snow"))
+    if a.continue_from and os.path.abspath(a.continue_from) == out:
+        sys.exit("--out-dir must differ from --continue-from")
+    for sub in ("input", "output", "state", "logs"):
+        os.makedirs(os.path.join(out, sub), exist_ok=True)
+    work_root = os.path.abspath(a.work_dir or os.path.join(out, "work"))
+    os.makedirs(work_root, exist_ok=True)
+
+    # --- host daily fields -----------------------------------------------------------
+    with xr.open_dataset(cfg["grid"]) as g:
+        lon2d = np.mod(np.squeeze(g[cfg["lon"]].values).astype(float) + 180.0, 360.0) - 180.0
+        lat2d = np.squeeze(g[cfg["lat"]].values).astype(float)
+    host = {k: [] for k in ("siconc", "sithick", "sisnthick", "sitempbot", "sisali")}
+    dates, has_tb, has_sal = [], True, True
+    for y in years:
+        with xr.open_dataset(model_file(cfg, "ice", y), **CFTIME_KW) as d:
+            tdim = d["siconc"].dims[0]
+            tname = "time_counter" if "time_counter" in d.coords else tdim
+            dates += [(t.year, t.month, t.day) for t in d[tname].values]
+            for k in ("siconc", "sithick", "sisnthick"):
+                host[k].append(d[k].values.astype(np.float32))
+            if "sitempbot" in d:
+                tb = d["sitempbot"].values.astype(np.float32)
+                if np.nanmedian(tb) > 100:
+                    tb = tb - 273.15
+                host["sitempbot"].append(tb)
+            else:
+                has_tb = False
+            if "sisali" in d:
+                host["sisali"].append(d["sisali"].values.astype(np.float32))
+            else:
+                has_sal = False
+    for k in ("siconc", "sithick", "sisnthick"):
+        host[k] = np.concatenate(host[k])
+    if has_tb:
+        host["sitempbot"] = np.concatenate(host["sitempbot"])
+    if has_sal:
+        host["sisali"] = np.concatenate(host["sisali"])
+    k_model = DEFAULT_K_MODEL[a.model] if a.ice_k == "auto" else a.ice_k
+    if k_model == "sis2":
+        print(f"ice conductivity: SIS2 constant {a.ki} W m-1 K-1")
+    elif k_model.startswith("si3"):
+        print(f"ice conductivity: SI3 {k_model[4:].upper()} formula, salinity "
+              + ("from host sisali" if has_sal else f"{a.ice_salinity} g/kg (no sisali in the ice files)"))
+    else:
+        print("ice conductivity: SNOWPACK pure ice (~2.2 W m-1 K-1)")
+    # only schedule days covered by the forcing
+    f0, f1 = forcing_period(atm_dir, a.model, years)
+    keep = np.array([f0.date() <= dt.date(*d) <= f1.date() for d in dates])
+    if not keep.any():
+        sys.exit(f"the forcing ({f0} - {f1}) does not overlap the ice files")
+    if not keep.all():
+        print(f"note: forcing covers {f0:%Y-%m-%d} - {f1:%Y-%m-%d}; host days outside are ignored")
+    dates = [d for d, k in zip(dates, keep) if k]
+    for k in list(host):
+        if len(host[k]):
+            host[k] = host[k][keep]
+    print(f"ice-base temperature: {'host sitempbot' if has_tb else f'{T_FREEZE_DEFAULT} degC (no sitempbot in the ice files)'}")
+
+    conc = np.nan_to_num(host["siconc"], nan=0.0)
+    ice_any = (conc >= a.min_conc).any(axis=0) & np.isfinite(host["siconc"][0])
+    sel = ice_any.copy()
+    if a.hemisphere != "both":
+        sel &= (lat2d > 0) if a.hemisphere == "N" else (lat2d < 0)
+    cell_list = list(a.cells or [])
+    if a.cells_from:
+        for line in open(a.cells_from):
+            m = re.search(r"_j(\d+)_i(\d+)", line)
+            if m:
+                cell_list.append(f"{int(m.group(1))},{int(m.group(2))}")
+    if a.continue_from and not cell_list:
+        # keep the previous run's columns; with --max-cells only those (not a new subsample)
+        with open(os.path.join(os.path.abspath(a.continue_from), "columns.csv")) as fh:
+            prev = [(int(r["j"]), int(r["i"])) for r in csv.DictReader(fh)]
+        if a.max_cells:
+            cell_list = [f"{j},{i}" for j, i in prev]
+            a.max_cells = None
+        else:
+            for j, i in prev:
+                sel[j, i] |= ice_any[j, i]
+    if cell_list:
+        want = np.zeros_like(sel)
+        for cc in cell_list:
+            j, i = map(int, cc.split(","))
+            want[j, i] = True
+        sel &= want
+    jj, ii = np.nonzero(sel)
+    if a.max_cells and jj.size > a.max_cells:
+        k = np.unique(np.linspace(0, jj.size - 1, a.max_cells).round().astype(int))
+        jj, ii = jj[k], ii[k]
+    if jj.size == 0:
+        sys.exit("no cells with ice")
+    print(f"{a.model}: {jj.size} cells with ice (concentration >= {a.min_conc}) in {years}")
+
+    # --- forcing -----------------------------------------------------------------------
+    stamps, f = build_forcing(atm_dir, a.model, cfg, years, jj, ii,
+                              SimpleNamespace(bheat="thermo", bheat_min_sic=a.min_conc))
+    stamps = [dt.datetime(t.year, t.month, t.day, t.hour, t.minute) for t in stamps]
+    day_of = {dd: n for n, dd in enumerate(dates)}
+    if has_tb:
+        tb_all = host["sitempbot"][:, jj, ii]
+        tb_all = np.where(np.isfinite(tb_all), tb_all, T_FREEZE_DEFAULT)
+    else:
+        tb_all = np.full((len(dates), jj.size), T_FREEZE_DEFAULT, np.float32)
+    tsg = np.empty_like(f["TA"])
+    for n, t in enumerate(stamps):
+        tsg[n] = tb_all[day_of.get((t.year, t.month, t.day), 0)] + 273.15
+    f.pop("GEO_HEAT")
+    f["TSG"] = tsg
+    pads = [stamps[0] - dt.timedelta(seconds=k * DT_JRA) for k in (2, 1)]
+    tstr = [t.strftime("%Y-%m-%dT%H:%M") for t in pads + stamps]
+    for k in f:
+        f[k] = np.concatenate([f[k][:1], f[k][:1], f[k]])
+    f["PSUM"][:2] = 0.0
+    day_start = [dt.datetime(*d).strftime("%Y-%m-%dT%H:%M") for d in dates]
+    stamp_idx = {t.strftime("%Y-%m-%dT%H:%M"): n + 2 for n, t in enumerate(stamps)}
+    last_stamp = stamps[-1].strftime("%Y-%m-%dT%H:%M")
+
+    # --- inputs per cell -----------------------------------------------------------------
+    print("writing forcing ...", flush=True)
+    snowpack = find_snowpack(a.snowpack)
+    bindir = os.path.dirname(snowpack)
+    libs = ":".join([bindir, os.path.join(os.path.dirname(bindir), "lib"),
+                     os.path.join(ROOT, "meteoio/lib"), os.path.join(ROOT, "snowpack/lib")])
+    libenv = {"LD_LIBRARY_PATH": libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""),
+              "DYLD_LIBRARY_PATH": libs + ":" + os.environ.get("DYLD_LIBRARY_PATH", "")}
+    jobs, rows = [], []
+    for n in range(jj.size):
+        j, i = int(jj[n]), int(ii[n])
+        cell = f"{a.model}_j{j:03d}_i{i:03d}"
+        lat, lon = float(lat2d[j, i]), float(lon2d[j, i])
+        if not np.isfinite(f["TA"][:, n]).all():
+            print(f"  {cell}: missing forcing, skipped")
+            continue
+        data = np.where(np.isfinite(np.stack([f[k][:, n] for k in FIELDS], 1)),
+                        np.stack([f[k][:, n] for k in FIELDS], 1), NODATA)
+        with open(os.path.join(out, "input", cell + ".smet"), "w") as fh:
+            fh.write("SMET 1.1 ASCII\n[HEADER]\n"
+                     f"station_id   = {cell}\nstation_name = {cell}\nlatitude     = {lat:.5f}\n"
+                     f"longitude    = {lon:.5f}\naltitude     = 0\nnodata       = {NODATA:.0f}\ntz           = 0\n"
+                     "source       = JRA55-do (regridded); TSG = host ice-base temperature\n"
+                     f"fields       = timestamp {' '.join(FIELDS)}\n[DATA]\n")
+            fh.write("\n".join(FMT % ((ts,) + tuple(r)) for ts, r in zip(tstr, data.tolist())) + "\n")
+        c_ice = np.nan_to_num(host["siconc"][:, j, i], nan=0.0)
+        hi = host["sithick"][:, j, i]
+        ice = (c_ice >= a.min_conc) & np.isfinite(hi) & (hi > 0)
+        segs = make_segments(ice, day_start, last_stamp, a.update_days)
+        if not segs:
+            continue
+        carry, carry_ok = None, False
+        if a.continue_from and ice[0]:
+            prev = os.path.join(os.path.abspath(a.continue_from), "output", f"{cell}_final.sno")
+            if os.path.exists(prev):
+                st = read_end_state(prev)
+                pdate = [h for h in st[0] if h.startswith("ProfileDate")]
+                if pdate and pdate[0].split("=")[1].strip()[:16] <= day_start[0]:
+                    carry, carry_ok = st, True
+        ta_day = np.array([f["TA"][stamp_idx.get(ds, 2), n] for ds in day_start])
+        jobs.append(dict(cell=cell, hemi="N" if lat > 0 else "S", lat=lat, lon=lon, out_dir=out,
+                         work_root=work_root, snowpack=snowpack, libenv=libenv, segments=segs,
+                         hi=hi, hs=host["sisnthick"][:, j, i], tb=tb_all[:, n] + 273.15, ta=ta_day,
+                         min_thick=a.min_thick, init_snow=a.init_snow == "host", carry=carry,
+                         k_model=k_model, ki=a.ki, update_days=a.update_days,
+                         sal=(np.where(np.isfinite(host["sisali"][:, j, i]), host["sisali"][:, j, i],
+                                       a.ice_salinity) if has_sal else np.full(len(dates), a.ice_salinity)),
+                         carry_ok=carry_ok, ends_with_ice=bool(ice[-1])))
+        rows.append([cell, cell, "snow", "N" if lat > 0 else "S", j, i, f"{lat:.4f}", f"{lon:.4f}",
+                     f"{c_ice[0]:.4f}", f"{np.nan_to_num(hi[0]):.4f}",
+                     f"{np.nan_to_num(host['sisnthick'][0, j, i]):.4f}", int(ice.sum()), len(segs)])
+    with open(os.path.join(out, "columns.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["sno", "cell", "exp", "hemi", "j", "i", "lat", "lon", "conc", "h_ice", "h_snow",
+                    "ice_days", "segments"])
+        w.writerows(rows)
+    with open(os.path.join(out, "io_template.ini"), "w") as fh:
+        fh.write(INI.format(inp="<work>", state=os.path.join(out, "state"), work="<work>",
+                           buffer=a.update_days + 3))
+    print(f"  {len(jobs)} columns, {sum(len(jb['segments']) for jb in jobs)} segments "
+          f"({_time.time() - t_start:.0f} s)", flush=True)
+
+    # --- run -----------------------------------------------------------------------------
+    status = open(os.path.join(out, "logs", "run_status.txt"), "w")
+    stats = []
+    with ProcessPoolExecutor(max_workers=a.workers) as ex:
+        futs = {ex.submit(run_column, jb): jb["cell"] for jb in jobs}
+        for n, fu in enumerate(as_completed(futs), 1):
+            try:
+                st = fu.result()
+            except Exception as e:                     # driver error for this column
+                st = dict(cell=futs[fu], segments=0, failures=-1, overheat_steps=0, restarts_from_host=0)
+                print(f"  {futs[fu]}: driver error {e!r}")
+            stats.append(st)
+            status.write(f"{'done  ' if st['failures'] == 0 else 'FAILED'} {st['cell']} "
+                         f"failures={st['failures']}\n")
+            status.flush()
+            if n % 500 == 0 or n == len(jobs):
+                print(f"  {n}/{len(jobs)} columns ({_time.time() - t_start:.0f} s)", flush=True)
+    status.close()
+    with open(os.path.join(out, "logs", "column_stats.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, ["cell", "segments", "failures", "restarts_from_host", "overheat_steps"])
+        w.writeheader()
+        w.writerows(stats)
+    nf = sum(s["failures"] != 0 for s in stats)
+    nh = sum(s["overheat_steps"] > 0 for s in stats)
+    print(f"\n{len(stats)} columns: {len(stats) - nf} without failures, {nf} with failed segments "
+          f"(those restarted from the host; see logs/column_stats.csv)")
+    print(f"columns whose surface exceeded {OVERHEAT_C} degC (slab ran out of ice to melt): {nh}"
+          + ("  -> consider a smaller --update-days" if nh else ""))
+    print(f"outputs in {out}/output  ({_time.time() - t_start:.0f} s)")
+
+
+if __name__ == "__main__":
+    main()
