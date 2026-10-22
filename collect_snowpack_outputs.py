@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
 Map SNOWPACK column output (runs/<model>/output/<cell>_<exp>.smet) back onto the ocean
-model grid and save it as NetCDF, e.g. for comparison with the host model's icemod files.
+model grid and save it as NetCDF, e.g. for comparison with the host model's history files.
 
   python collect_snowpack_outputs.py runs/eORCA1
   python collect_snowpack_outputs.py runs/eORCA1 runs/eORCA1_1971 --out snowpack_eORCA1_1970-1971.nc
@@ -24,6 +24,7 @@ columns whose output reaches the end of the period.
 import argparse
 import csv
 import os
+import re
 import sys
 import time as _time
 from concurrent.futures import ProcessPoolExecutor
@@ -38,7 +39,7 @@ from regrid_jra55do import MODELS
 DEFAULT_VARS = [
     "Ice_thickness", "Snow_thickness", "Total_thickness", "Freeboard", "Sea_level",
     "TSS_mod", "T_bottom", "Qs", "Ql", "Qg", "Qr", "OLWR", "ILWR", "ISWR", "RSWR", "pAlbedo",
-    "SWE", "Avg_bulk_salinity", "Avg_brine_salinity", "Bulk_salinity",
+    "SWE", "Avg_bulk_salinity", "Avg_brine_salinity", "Bulk_salinity", "snow_density", "snow_conductivity",
     "Bottom_salinity_flux", "Top_salinity_flux", "Total_Flooding_Bucket",
 ]
 META = {
@@ -124,10 +125,11 @@ def read_smet(path, names, freq):
     return df[~df.index.duplicated(keep="last")]
 
 
-def read_pro(path, freq, ice_density=ICE_DENSITY):
+def read_pro(path, freq, ice_density=ICE_DENSITY, split="density"):
     """Snow/ice thickness, snow density and effective snow conductivity from a SNOWPACK .pro
-    file -> DataFrame, or None. Snow = the elements above the topmost element whose total
-    density (0502: ice + brine/water) is >= ice_density; ice = everything below."""
+    file -> DataFrame, or None. split='density' (SNOWPACK sea-ice runs): snow = the elements
+    above the topmost element whose total density (0502: ice + brine/water) is >= ice_density.
+    split='height' (run_snow_on_ice.py, ice slab = soil layers): snow = elements above height 0."""
     if not os.path.exists(path):
         return None
     recs, cur = [], None
@@ -139,8 +141,11 @@ def read_pro(path, freq, ice_density=ICE_DENSITY):
         rho, k = np.array(c["0502"]), np.array(c["0521"])
         n = min(len(rho), len(k), len(z) - 1)
         dz, rho, k = np.diff(z)[:n], rho[:n], k[:n]
-        dense = np.nonzero(rho >= ice_density)[0]
-        top = dense[-1] + 1 if dense.size else 0
+        if split == "height":                              # slab elements lie below z = 0
+            top = int((z[1:n + 1] <= 1e-6).sum())
+        else:
+            dense = np.nonzero(rho >= ice_density)[0]
+            top = dense[-1] + 1 if dense.size else 0
         s = slice(top, n)
         hs, hi = dz[s].sum(), dz[:top].sum()
         if hs > 0:
@@ -172,14 +177,14 @@ def read_pro(path, freq, ice_density=ICE_DENSITY):
 
 
 def _read_job(args):
-    key, paths, names, freq, ice_density = args
+    key, paths, names, freq, ice_density, split = args
     smet_names = [n for n in names if n not in PRO_VARS]
     pro_names = [n for n in names if n in PRO_VARS]
     parts = []
     for p in paths:
         d = read_smet(p, smet_names, freq) if smet_names else None
         if pro_names:
-            q = read_pro(p[:-5] + ".pro", freq, ice_density)
+            q = read_pro(p[:-5] + ".pro", freq, ice_density, split)
             q = q[pro_names] if q is not None else None
             d = q if d is None else (d if q is None else d.join(q, how="outer"))
         if d is not None and not d.empty:
@@ -219,16 +224,22 @@ def main():
         sys.exit(f"cannot infer a single model from column ids: {sorted(models)[:5]}")
     model = models.pop()
     cats = sorted({c["exp"] for c in cols.values()})
-    by_cat = cats != ["mean"]
-    if by_cat and "mean" in cats:
-        sys.exit("run directories mix --itd mean and --itd categories")
+    is_cat = [bool(re.fullmatch(r"c\d+", c)) for c in cats]
+    by_cat = any(is_cat)                            # --itd categories runs: exp = c1, c2, ...
+    if by_cat and not all(is_cat) or not by_cat and len(cats) > 1:
+        sys.exit(f"run directories mix different column types: {cats}")
     out = a.out or os.path.join(a.run_dirs[0], f"snowpack_{model}.nc")
     print(f"{model}: {len(cols)} columns from {len(a.run_dirs)} run dir(s), {len(a.vars)} variables, "
           f"freq={a.freq}", flush=True)
 
     # --- read all columns (parallel) ----------------------------------------------
     keys = list(cols)
-    jobs = [(k, cols[k]["paths"], a.vars, a.freq, a.ice_density) for k in keys]
+    # runs from run_snow_on_ice.py (ice slab as soil layers) split snow/ice at height 0
+    modes = {os.path.exists(os.path.join(d, "io_template.ini")) for d in a.run_dirs}
+    if len(modes) != 1:
+        sys.exit("run directories mix SNOWPACK sea-ice runs and run_snow_on_ice.py runs")
+    split = "height" if modes.pop() else "density"
+    jobs = [(k, cols[k]["paths"], a.vars, a.freq, a.ice_density, split) for k in keys]
     data = {}
     with ProcessPoolExecutor(max_workers=a.workers) as ex:
         for n, (k, df) in enumerate(ex.map(_read_job, jobs, chunksize=64), 1):
@@ -304,6 +315,10 @@ def main():
         v = nc.createVariable(var, "f4", ("time",) + sp, zlib=True, complevel=4,
                               fill_value=np.float32(np.nan), chunksizes=chunks)
         units, desc = META.get(var, ("", var))
+        if split == "height" and var == "snow_thickness":
+            desc = "snow thickness on the host-model ice (from .pro)"
+        elif split == "height" and var == "ice_thickness":
+            desc = "ice slab thickness = host sithick at the last restart (from .pro)"
         v.units, v.long_name, v.coordinates = units, desc, "lon lat"
         full = np.full(shape, np.nan, np.float32)
         if by_cat:
@@ -317,7 +332,10 @@ def main():
     nc.title = f"SNOWPACK sea-ice columns on the {model} grid"
     nc.source_runs = " ".join(os.path.abspath(d) for d in a.run_dirs)
     nc.frequency = a.freq
-    if PRO_VARS & set(a.vars):
+    if PRO_VARS & set(a.vars) and split == "height":
+        nc.snow_ice_split = ("lowercase snow_/ice_ variables: daily .pro snapshots; snow on host-model ice "
+                             "(run_snow_on_ice.py): ice = the slab of host sithick, snow = layers above it.")
+    elif PRO_VARS & set(a.vars):
         nc.snow_ice_split = (f"lowercase snow_/ice_ variables: daily .pro snapshots; snow = layers above "
                              f"the topmost layer with total density >= {a.ice_density} kg m-3. "
                              "SNOWPACK's Snow_thickness/Ice_thickness use ice-only density > 800 kg m-3 "

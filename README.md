@@ -20,3 +20,17 @@ Then, we simply run our simulation:
     qsub run_snowpack_S.pbs
 
 SNOWPACK is a 1D model, so we can parallelise across Arctic and Antarctic.
+
+To save the output into a manageable format and allow comparisons back to the original numerical model, we can run the following script which outputs a single netcdf file:
+
+    python collect_snowpack_outputs.py runs/eORCA1_snow_1970_N runs/eORCA1_snow_1970_S --out snow_eORCA1_1970.nc
+
+To run the next year, you would then do:
+
+    python regrid_jra55do.py --model eORCA1 --years 1971 --out-dir Data/Atm/eORCA1 \
+            --jra-mask Data/misc/sftof_input4MIPs_atmosphericState_OMIP_MRI-JRA55-do-1-6-0_gr.nc
+    sed -i 's/YEAR=1970/YEAR=1971/g' run_snowpack*.pbs
+    qsub run_snowpack_N.pbs
+    qsub run_snopack_S.pbs
+    python collect_snowpack_outputs.py runs/eORCA1_snow_1971_N runs/eORCA1_snow_1971_S --out snow_eORCA1_1971.nc
+    
