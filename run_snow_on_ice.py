@@ -16,8 +16,10 @@ The host model decides where and when there is ice, and how thick it is:
     sithick, snow of sisnthick unless --init-snow none);
   * if a segment fails, the column restarts from the host state at the next segment.
 
-Ice-base temperature: the daily host field 'sitempbot' if the ice files contain it
-(K or degC), otherwise -1.8 degC.
+Ice-base temperature (in this order): the daily host field 'sitempbot' if the ice files contain
+it (K or degC); else the freezing point of the daily sea-surface salinity, computed as the host
+does it (eORCA1: TEOS-10 from 'sss_abs' in the MODELS 'ocn' file; OM4: -0.054 * 'SSS' from the
+'ice' file); else -1.8 degC.
 
 Outputs (compatible with collect_snowpack_outputs.py):
   <out_dir>/output/<cell>_snow.smet|.pro   SNOWPACK output joined over all segments
@@ -43,7 +45,6 @@ import subprocess
 import sys
 import time as _time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from types import SimpleNamespace
 
 import numpy as np
 import xarray as xr
@@ -55,7 +56,17 @@ T_FREEZE_DEFAULT = -1.8            # degC, ice-base temperature when there is no
 RHO_ICE, K_ICE, K_SNOW = 917.0, 2.1, 0.3
 SLAB_ICE, SLAB_AIR, SLAB_SOIL = 0.95, 0.03, 0.02   # slab volume fractions (ice in a soil matrix)
 SLAB_DZ, SLAB_MIN_LAYERS, SLAB_MAX_LAYERS = 0.10, 3, 20
-ELEM_DZ = 0.02
+ELEM_DZ = 0.02                     # finite-element thickness in fresh snow layers [m]
+# ... and in the ice slab [(depth limit below the ice surface m, element dz m)]. Coarser slab
+# elements (10 cm, or graded 2/5/10 cm) changed the snow results (interface T by up to 1-2 degC)
+# for little speed-up, so the slab stays at 2 cm; its .pro output is compacted instead
+# (compact_profile).
+SLAB_ELEM_DZ = [(1e9, 0.02)]
+PRO_KEEP_TOP_SLAB = 1              # slab elements kept as they are in the .pro (the rest is merged)
+
+
+def slab_elem_dz(depth):
+    return next(dz for lim, dz in SLAB_ELEM_DZ if depth < lim)
 SNOW_RHO, SNOW_LAYER_DZ, MIN_SNOW = 330.0, 0.05, 0.005
 HELD_MAX = 3.0                     # kg m-2: most snowfall SNOWPACK can hold back (2 cm x ~150 kg m-3)
 OVERHEAT_C = 0.5                   # surface warmer than this = slab has run out of ice to melt
@@ -66,6 +77,62 @@ RHO_SLAB_MATRIX, C_ICE = 1.0, 2100.0
 RCND_I = 2.034396                  # NEMO phycst rcnd_i [W m-1 K-1]
 K_MIN_SI3 = 0.10                   # SI3 zkimin
 DEFAULT_K_MODEL = {"eORCA1": "si3_p07", "OM4": "sis2"}
+
+
+# Ice-base temperature from sea-surface salinity, as each host model computes it
+#   eORCA1 (SI3): t_bo = eos_fzp(sss_m), TEOS-10 with absolute salinity (ln_teos10 = .true.)
+#   OM4 (SIS2):   T_fr_ocn = T_Freeze(s_surf) = DTFREEZE_DS * S, linear (default -0.054)
+TF_FORMULA = {"eORCA1": "teos10", "OM4": "linear"}
+SSS_FILE_KEY = {"eORCA1": "ocn", "OM4": "ice"}           # MODELS entry holding the salinity
+SSS_NAMES = {"teos10": (["sss_abs", "sos_abs"], ["sos", "sss", "SSS"]),   # (preferred, fallback)
+             "linear": (["SSS", "sos", "sss"], [])}
+
+
+def freezing_point(sss, formula, dtf_ds=-0.054):
+    """Sea-water freezing temperature [degC] at the surface from salinity [g/kg or psu]."""
+    s = np.asarray(sss, dtype=np.float64)
+    if formula == "linear":
+        return dtf_ds * s
+    zs = np.sqrt(np.abs(s) / 35.16504)                  # NEMO eosbn2.F90 eos_fzp, TEOS-10 branch
+    p = ((((1.46873e-03 * zs - 9.64972e-03) * zs + 2.28348e-02) * zs - 3.12775e-02) * zs
+         + 2.07679e-02) * zs - 5.87701e-02
+    return p * s
+
+
+def read_sss(cfg, model, years, dates, path_override=None):
+    """Daily sea-surface salinity on the host grid for `dates` -> (array or None, description)."""
+    formula = TF_FORMULA[model]
+    key = SSS_FILE_KEY[model]
+    if not path_override and key not in cfg:
+        return None, f"no '{key}' file in MODELS"
+    pref, fallback = SSS_NAMES[formula]
+    by_date, name = {}, None
+    for y in years:
+        path = path_override.format(year=y) if path_override else model_file(cfg, key, y)
+        if not os.path.exists(path):
+            return None, f"{path} not found"
+        with xr.open_dataset(path, **CFTIME_KW) as d:
+            name = next((v for v in pref + fallback if v in d), None)
+            if name is None:
+                return None, f"none of {pref + fallback} in {path}"
+            v = d[name]
+            tname = v.dims[0]
+            times = d[tname].values
+            vals = np.squeeze(v.values).astype(np.float32)
+            if vals.ndim == 2:
+                vals = vals[None]
+            for n, t in enumerate(times):
+                by_date[(t.year, t.month, t.day)] = vals[n]
+    shape = next(iter(by_date.values())).shape
+    sss = np.stack([by_date.get(dd, np.full(shape, np.nan, np.float32)) for dd in dates])
+    sss = np.where((sss > 0) & (sss < 50), sss, np.nan)  # land / fill values
+    n_missing = sum(dd not in by_date for dd in dates)
+    desc = f"{name} with the {'TEOS-10' if formula == 'teos10' else 'SIS2 linear'} freezing point"
+    if formula == "teos10" and name in fallback:
+        desc += " (practical salinity used as absolute: error < 0.01 degC)"
+    if n_missing:
+        desc += f"; {n_missing} days without salinity use {T_FREEZE_DEFAULT} degC"
+    return sss, desc
 
 
 def k_ice_snowpack(t_k):
@@ -262,7 +329,7 @@ def slab_layers(hi, t_top, t_base, prev=None, k_target=None):
                          Vol_Frac_I=ice, Vol_Frac_W=0.0, Vol_Frac_V=round(1.0 - ice - SLAB_SOIL, 6),
                          Vol_Frac_S=SLAB_SOIL, Rho_S=RHO_SLAB_MATRIX, Conduc_S=cond, HeatCapac_S=heat_cap,
                          rg=10000.0, rb=0.0, dd=0.0, sp=0.0, mk=0, mass_hoar=0.0,
-                         ne=max(1, math.ceil(dz / ELEM_DZ)), CDot=0.0, metamo=0.0))
+                         ne=max(1, math.ceil(dz / slab_elem_dz((n - k - 1) * dz))), CDot=0.0, metamo=0.0))
     return rows
 
 
@@ -333,6 +400,50 @@ def read_end_state(path):
 # ============================================================================
 # One column
 # ============================================================================
+PRO_CATEGORICAL = {"0504", "0513"}  # element ID, grain type code: not averaged
+
+
+def compact_profile(block):
+    """One .pro profile block -> the same with the ice slab below its top PRO_KEEP_TOP_SLAB
+    elements merged into a single thickness-weighted element. Snow elements, the top of the slab
+    and the total ice thickness are unchanged; this removes ~90 % of the .pro volume."""
+    lines = block.split("\n")
+    parsed = {}
+    for n, l in enumerate(lines):
+        if l[:4].isdigit() and l[4:5] == ",":
+            parts = l.split(",")
+            parsed[n] = (parts[0], parts[1], parts[2:])
+    z_line = next((n for n, (c, _, _) in parsed.items() if c == "0501"), None)
+    if z_line is None:
+        return block
+    z = [float(v) for v in parsed[z_line][2]]
+    n_el = len(z) - 1
+    n_slab = sum(1 for v in z[1:] if v <= 1e-6)
+    n_merge = n_slab - PRO_KEEP_TOP_SLAB
+    if n_merge < 2:
+        return block
+    dz = [z[e + 1] - z[e] for e in range(n_merge)]
+    w = sum(dz)
+    for n, (code, cnt, vals) in parsed.items():
+        if code == "0501":
+            new = [vals[0]] + vals[n_merge:]
+        elif len(vals) == n_el:
+            head = vals[:n_merge]
+            try:
+                x = [float(v) for v in head]
+                if code in PRO_CATEGORICAL or any(v <= NODATA for v in x):
+                    m = head[-1]
+                else:
+                    m = f"{sum(a * b for a, b in zip(x, dz)) / w:.6g}"
+            except ValueError:
+                m = head[-1]
+            new = [m] + vals[n_merge:]
+        else:
+            continue                                   # per-snow-layer or summary lines: as they are
+        lines[n] = ",".join([code, str(len(new))] + new)
+    return "\n".join(lines)
+
+
 def append_output(src, dst, kind, last):
     """Append SNOWPACK output (smet or pro) to the joined file, skipping times <= last."""
     if not os.path.exists(src):
@@ -365,7 +476,7 @@ def append_output(src, dst, kind, last):
             d = dt.datetime.strptime(b[:19], "%d.%m.%Y %H:%M:%S").strftime("%Y-%m-%dT%H:%M")
             if last and d <= last:
                 continue
-            keep.append("0500," + b.rstrip("\n"))
+            keep.append(compact_profile("0500," + b.rstrip("\n")))
             last = d
         body = "\n".join(keep)
     with open(dst, "a") as fh:
@@ -483,8 +594,7 @@ def run_column(c):
         snowfall = write_seg_forcing(os.path.join(work, cell + ".smet"), f_head, f_rows, t0, t1, held)
         r = subprocess.run([c["snowpack"], "-c", ini, "-e", t1], env=env, cwd=work,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        log.write(f"=== segment {t0} -> {t1} (exit {r.returncode}, held-back snow in {held:.3f} kg/m2)\n"
-                  f"{r.stdout}\n")
+        seg_head = f"=== segment {t0} -> {t1} (exit {r.returncode}, held-back snow in {held:.3f} kg/m2)\n"
         st["segments"] += 1
         # SNOWPACK only adds snowfall once it makes a HEIGHT_NEW_ELEM (2 cm) layer and does not save
         # the remainder in its .sno: carry it into the next segment (capped at what it can hold back)
@@ -496,6 +606,10 @@ def run_column(c):
         if ok:                                          # the end state must be at the segment end
             with open(seg_sno) as fh:
                 ok = t1 in fh.read().split("[DATA]")[0]
+        # log: SNOWPACK's warnings/errors for every segment, its full output only when one fails
+        msgs = r.stdout if not ok else "".join(l + "\n" for l in r.stdout.split("\n")
+                                               if l.startswith(("[W]", "[E]")))
+        log.write(seg_head + msgs)
         if ok:
             carried = read_end_state(seg_sno)
         else:
@@ -573,6 +687,10 @@ def main():
                         "'sisali' (default 5 = SI3 rn_sal_gd)")
     p.add_argument("--atm-dir", help="default: Data/Atm/<model>")
     p.add_argument("--ice-file", help="override the daily ice output path pattern (may contain {year})")
+    p.add_argument("--sss-file", help="override the file with daily sea-surface salinity (may contain {year}); "
+                                      "default: MODELS 'ocn' (eORCA1) or 'ice' (OM4)")
+    p.add_argument("--dtfreeze-ds", type=float, default=-0.054,
+                   help="SIS2 DTFREEZE_DS [degC per g/kg] for the OM4 ice-base temperature")
     p.add_argument("--out-dir", help="default: runs/<model>_snow")
     p.add_argument("--continue-from", metavar="RUN_DIR", help="carry the snow over from a previous run")
     p.add_argument("--hemisphere", choices=["N", "S", "both"], default="both")
@@ -629,6 +747,16 @@ def main():
         host[k] = np.concatenate(host[k])
     if has_tb:
         host["sitempbot"] = np.concatenate(host["sitempbot"])
+        tb_source = "host sitempbot"
+    else:                                              # compute it from sea-surface salinity
+        sss, why = read_sss(cfg, a.model, years, dates, a.sss_file)
+        if sss is not None:
+            host["sitempbot"] = freezing_point(sss, TF_FORMULA[a.model], a.dtfreeze_ds).astype(np.float32)
+            has_tb = True
+            tb_source = f"from sea-surface salinity: {why}"
+        else:
+            host["sitempbot"] = []
+            tb_source = f"{T_FREEZE_DEFAULT} degC (no sitempbot in the ice files; salinity: {why})"
     if has_sal:
         host["sisali"] = np.concatenate(host["sisali"])
     k_model = DEFAULT_K_MODEL[a.model] if a.ice_k == "auto" else a.ice_k
@@ -650,7 +778,7 @@ def main():
     for k in list(host):
         if len(host[k]):
             host[k] = host[k][keep]
-    print(f"ice-base temperature: {'host sitempbot' if has_tb else f'{T_FREEZE_DEFAULT} degC (no sitempbot in the ice files)'}")
+    print(f"ice-base temperature: {tb_source}")
 
     conc = np.nan_to_num(host["siconc"], nan=0.0)
     ice_any = (conc >= a.min_conc).any(axis=0) & np.isfinite(host["siconc"][0])
@@ -688,8 +816,7 @@ def main():
     print(f"{a.model}: {jj.size} cells with ice (concentration >= {a.min_conc}) in {years}")
 
     # --- forcing -----------------------------------------------------------------------
-    stamps, f = build_forcing(atm_dir, a.model, cfg, years, jj, ii,
-                              SimpleNamespace(bheat="thermo", bheat_min_sic=a.min_conc))
+    stamps, f = build_forcing(atm_dir, a.model, cfg, years, jj, ii, None, heat_flux=False)
     stamps = [dt.datetime(t.year, t.month, t.day, t.hour, t.minute) for t in stamps]
     day_of = {dd: n for n, dd in enumerate(dates)}
     if has_tb:
@@ -700,7 +827,6 @@ def main():
     tsg = np.empty_like(f["TA"])
     for n, t in enumerate(stamps):
         tsg[n] = tb_all[day_of.get((t.year, t.month, t.day), 0)] + 273.15
-    f.pop("GEO_HEAT")
     f["TSG"] = tsg
     pads = [stamps[0] - dt.timedelta(seconds=k * DT_JRA) for k in (2, 1)]
     tstr = [t.strftime("%Y-%m-%dT%H:%M") for t in pads + stamps]

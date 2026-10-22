@@ -58,13 +58,14 @@ MODELS = {
     "eORCA1": dict(
         grid="/data/users/william.gregory.ext/DAMPEn/Input_Data/NEMO-SI3/domain_cfg.nc",
         lon="glamt", lat="gphit",
-        ice="/data/users/william.gregory.ext/eORCA1_JRA55_reference_BHEATdiag/history/eORCA1_1d_icemod_{year}-{year}.nc",
+        ice="/data/users/william.gregory.ext/eORCA1_JRA55_reference/history/eORCA1_1d_icemod_{year}-{year}.nc",
+        ocn="/data/users/william.gregory.ext/eORCA1_JRA55_reference/history/eORCA1_1d_grid_T_{year}-{year}.nc", #for sea-surface salinity
         restart="/data/users/william.gregory.ext/eORCA1_JRA55_spinup/restart/eORCA1_{hours}_restart_ice.nc",
     ),
     "OM4": dict(
         grid="/data/users/william.gregory.ext/OM4_1deg_JRA55_spinup/history/ice.static.nc",
         lon="GEOLON", lat="GEOLAT",
-        ice="/data/users/william.gregory.ext/OM4_1deg_JRA55_reference_BHEATdiag/history/{year}0101.nc.tar",
+        ice="/data/users/william.gregory.ext/OM4_1deg_JRA55_reference/history/{year}0101.nc.tar",
         ice_member="{year}0101.ice_daily.nc",
         restart="/data/users/william.gregory.ext/OM4_1deg_JRA55_spinup/restart/{year}0101.tar",
         restart_member="ice_model.res.nc",

@@ -342,7 +342,8 @@ def mean_to_stamps(x):
     return y
 
 
-def build_forcing(atm_dir, model, model_cfg, years, jj, ii, a):
+def build_forcing(atm_dir, model, model_cfg, years, jj, ii, a, heat_flux=True):
+    """JRA55-do -> SNOWPACK forcing fields; heat_flux=False skips GEO_HEAT (and the ice files)."""
     print("reading regridded JRA55-do ...", flush=True)
     raw = {}
     stamps = None
@@ -380,6 +381,8 @@ def build_forcing(atm_dir, model, model_cfg, years, jj, ii, a):
     f["P"] = raw.pop("psl")
     del rain, snow, tot
 
+    if not heat_flux:
+        return stamps, f
     print("reading ocean-to-ice heat flux ...", flush=True)
     daily = daily_heat_flux(model_cfg, years, jj, ii, a.bheat, a.bheat_min_sic)
     gh = np.full_like(f["TA"], np.nan)
