@@ -262,6 +262,8 @@ def main():
     ncat = len(cats) if by_cat else 0
     ci = {c: n for n, c in enumerate(cats)}
 
+    if not os.path.exists(os.path.dirname(out)):
+        os.makedirs(os.path.dirname(out))
     nc = netCDF4.Dataset(out, "w", format="NETCDF4")
     nc.createDimension("time", len(times))
     if by_cat:
