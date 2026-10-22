@@ -31,6 +31,6 @@ To run the next year, you would then do:
             --jra-mask Data/misc/sftof_input4MIPs_atmosphericState_OMIP_MRI-JRA55-do-1-6-0_gr.nc
     sed -i 's/YEAR=1970/YEAR=1971/g' run_snowpack*.pbs
     qsub run_snowpack_N.pbs
-    qsub run_snopack_S.pbs
+    qsub run_snowpack_S.pbs
     python collect_snowpack_outputs.py runs/eORCA1_snow_1971_N runs/eORCA1_snow_1971_S --out snow_eORCA1_1971.nc
     
