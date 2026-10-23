@@ -44,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import time as _time
+import zlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
@@ -133,6 +134,39 @@ def read_sss(cfg, model, years, dates, path_override=None):
     if n_missing:
         desc += f"; {n_missing} days without salinity use {T_FREEZE_DEFAULT} degC"
     return sss, desc
+
+
+# Flooding (snow-ice formation), as the hosts do it: snow that pushes the ice surface below the
+# waterline is converted to snow-ice. The host's next-day sithick already contains that snow-ice,
+# so here the flooded snow is only removed from the bottom of SNOWPACK's snow pack.
+#   (rho_ice, rho_water) of each host: SI3 rhoi / rho0, SIS2 Rho_ice / Rho_ocean
+HOST_DENSITIES = {"eORCA1": (917.0, 1026.0), "OM4": (905.0, 1030.0)}
+RHO_W_SNP = 1000.0
+
+
+def flood_snow(snow_rows, fields, hi, rho_i, rho_w):
+    """Remove snow mass above what ice of thickness hi can carry with its surface at the waterline,
+    (rho_w - rho_i) * hi [kg m-2], from the bottom snow layers. snow_rows: SNOWPACK .sno rows
+    (strings, bottom -> top). Returns (new rows, removed mass kg m-2)."""
+    iL, iI, iW = fields.index("Layer_Thick"), fields.index("Vol_Frac_I"), fields.index("Vol_Frac_W")
+    rows = [r.split() for r in snow_rows]
+    mass = [float(r[iL]) * (RHO_ICE * float(r[iI]) + RHO_W_SNP * float(r[iW])) for r in rows]
+    excess = sum(mass) - (rho_w - rho_i) * hi
+    if excess <= 1e-6:
+        return snow_rows, 0.0
+    removed = 0.0
+    while rows and excess > 1e-9:
+        m = mass[0]
+        if m <= excess or float(rows[0][iL]) * (1 - excess / m) < 0.0025:   # whole layer floods
+            removed += m
+            excess -= m
+            rows.pop(0)
+            mass.pop(0)
+        else:                                          # part of the layer: thin it
+            rows[0][iL] = f"{float(rows[0][iL]) * (1 - excess / m):.6f}"
+            removed += excess
+            excess = 0.0
+    return [" ".join(r) for r in rows], removed
 
 
 def k_ice_snowpack(t_k):
@@ -559,7 +593,7 @@ def run_column(c):
         if os.path.exists(p):
             os.remove(p)
     seg_smet, seg_pro, seg_sno = (os.path.join(work, f"{cell}_seg.{e}") for e in ("smet", "pro", "sno"))
-    st = dict(segments=0, failures=0, overheat_steps=0, restarts_from_host=0)
+    st = dict(segments=0, failures=0, overheat_steps=0, restarts_from_host=0, flooded_kg_m2=0.0, flood_events=0)
     last_smet = last_pro = None
     carried = c["carry"]                               # state from --continue-from, or None
     for (d0, t0, t1, new_period) in c["segments"]:
@@ -577,6 +611,15 @@ def run_column(c):
             hdr, fields, prof, snow_rows = carried
             t_top = prof[0][1] if prof else c["ta"][d0]
             slab = slab_layers(hi, t_top, tb, prof, kt)
+            if c["flooding"]:
+                snow_rows, removed = flood_snow(snow_rows, fields, hi, *c["rho_iw"])
+                if removed > 0:
+                    st["flooded_kg_m2"] += removed
+                    st["flood_events"] += 1
+                    n_el = len(slab) + len(snow_rows)          # keep header indices within the column
+                    hdr = [re.sub(r"(ErosionLevel\s*=\s*)(\d+)",
+                                  lambda m: m.group(1) + str(min(int(m.group(2)), max(n_el - 1, 0))), h)
+                           for h in hdr]
             write_sno(os.path.join(state_dir, cell + ".sno"), cell, c["lat"], c["lon"], t0, slab,
                       snow_rows, fields, hdr)
         else:
@@ -644,6 +687,11 @@ def forcing_period(atm_dir, model, years):
     return min(ts), max(ts)
 
 
+def cell_part(j, i, n):
+    """Part (1..n) of grid cell (j, i): a fixed hash, so the same in every run and year."""
+    return zlib.crc32(f"{int(j)},{int(i)}".encode()) % n + 1
+
+
 def make_segments(ice, day_start, last_stamp, update_days):
     """Ice periods (consecutive ice days) cut into segments of update_days.
     Returns [(day index, start time str, end time str, starts a new ice period)]."""
@@ -676,6 +724,9 @@ def main():
                    help="restart interval [days]: the slab is rebuilt with the host's ice thickness")
     p.add_argument("--min-conc", type=float, default=0.15, help="host concentration that counts as ice")
     p.add_argument("--min-thick", type=float, default=0.05, help="minimum slab thickness [m]")
+    p.add_argument("--no-flooding", action="store_true",
+                   help="do not remove flooded snow (by default, at each restart snow that would push the "
+                        "host's ice below the waterline is removed, as the hosts turn it into snow-ice)")
     p.add_argument("--init-snow", choices=["host", "none"], default="host",
                    help="snow at the start of an ice period: host sisnthick, or none")
     p.add_argument("--ice-k", choices=["auto", "sis2", "si3_p07", "si3_u64", "snowpack"], default="auto",
@@ -697,6 +748,11 @@ def main():
     p.add_argument("--cells", nargs="+", metavar="J,I")
     p.add_argument("--cells-from", metavar="FILE")
     p.add_argument("--max-cells", type=int)
+    p.add_argument("--part", metavar="K/N",
+                   help="run only part K of N (1-based), to spread one run over N separate jobs. Cells are "
+                        "assigned by a fixed hash of (j, i): parts are similar in size and ice type, and a "
+                        "cell is in the same part every year (so --continue-from <part K dir> lines up). "
+                        "Default --out-dir: runs/<model>_snow_pK")
     p.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     p.add_argument("--snowpack", help="SNOWPACK executable (default: 'snowpack' on PATH, else local build)")
     p.add_argument("--work-dir", help="scratch for running segments (default: <out_dir>/work; a "
@@ -711,7 +767,14 @@ def main():
     if a.ice_file:
         cfg["ice"] = a.ice_file
     atm_dir = a.atm_dir or os.path.join(ROOT, f"Data/Atm/{a.model}")
-    out = os.path.abspath(a.out_dir or os.path.join(ROOT, "runs", f"{a.model}_snow"))
+    part = None
+    if a.part:
+        m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", a.part)
+        if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+            sys.exit("--part must be K/N with 1 <= K <= N, e.g. --part 2/4")
+        part = (int(m.group(1)), int(m.group(2)))
+    default_out = f"{a.model}_snow" + (f"_p{part[0]}" if part else "")
+    out = os.path.abspath(a.out_dir or os.path.join(ROOT, "runs", default_out))
     if a.continue_from and os.path.abspath(a.continue_from) == out:
         sys.exit("--out-dir must differ from --continue-from")
     for sub in ("input", "output", "state", "logs"):
@@ -811,6 +874,11 @@ def main():
     if a.max_cells and jj.size > a.max_cells:
         k = np.unique(np.linspace(0, jj.size - 1, a.max_cells).round().astype(int))
         jj, ii = jj[k], ii[k]
+    if part:
+        n_all = jj.size
+        keep = np.array([cell_part(j, i, part[1]) == part[0] for j, i in zip(jj, ii)], dtype=bool)
+        jj, ii = jj[keep], ii[keep]
+        print(f"part {part[0]}/{part[1]}: {jj.size} of {n_all} cells")
     if jj.size == 0:
         sys.exit("no cells with ice")
     print(f"{a.model}: {jj.size} cells with ice (concentration >= {a.min_conc}) in {years}")
@@ -881,6 +949,7 @@ def main():
                          work_root=work_root, snowpack=snowpack, libenv=libenv, segments=segs,
                          hi=hi, hs=host["sisnthick"][:, j, i], tb=tb_all[:, n] + 273.15, ta=ta_day,
                          min_thick=a.min_thick, init_snow=a.init_snow == "host", carry=carry,
+                         flooding=not a.no_flooding, rho_iw=HOST_DENSITIES[a.model],
                          k_model=k_model, ki=a.ki, update_days=a.update_days,
                          sal=(np.where(np.isfinite(host["sisali"][:, j, i]), host["sisali"][:, j, i],
                                        a.ice_salinity) if has_sal else np.full(len(dates), a.ice_salinity)),
@@ -908,7 +977,8 @@ def main():
             try:
                 st = fu.result()
             except Exception as e:                     # driver error for this column
-                st = dict(cell=futs[fu], segments=0, failures=-1, overheat_steps=0, restarts_from_host=0)
+                st = dict(cell=futs[fu], segments=0, failures=-1, overheat_steps=0, restarts_from_host=0,
+                          flooded_kg_m2=0.0, flood_events=0)
                 print(f"  {futs[fu]}: driver error {e!r}")
             stats.append(st)
             status.write(f"{'done  ' if st['failures'] == 0 else 'FAILED'} {st['cell']} "
@@ -918,7 +988,8 @@ def main():
                 print(f"  {n}/{len(jobs)} columns ({_time.time() - t_start:.0f} s)", flush=True)
     status.close()
     with open(os.path.join(out, "logs", "column_stats.csv"), "w", newline="") as fh:
-        w = csv.DictWriter(fh, ["cell", "segments", "failures", "restarts_from_host", "overheat_steps"])
+        w = csv.DictWriter(fh, ["cell", "segments", "failures", "restarts_from_host", "overheat_steps",
+                                "flooded_kg_m2", "flood_events"])
         w.writeheader()
         w.writerows(stats)
     nf = sum(s["failures"] != 0 for s in stats)
@@ -927,6 +998,10 @@ def main():
           f"(those restarted from the host; see logs/column_stats.csv)")
     print(f"columns whose surface exceeded {OVERHEAT_C} degC (slab ran out of ice to melt): {nh}"
           + ("  -> consider a smaller --update-days" if nh else ""))
+    if not a.no_flooding:
+        fl = [s["flooded_kg_m2"] for s in stats]
+        print(f"flooding: snow converted to snow-ice in {sum(v > 0 for v in fl)} columns, "
+              f"mean {np.mean(fl):.1f} kg m-2 per column (logs/column_stats.csv)")
     print(f"outputs in {out}/output  ({_time.time() - t_start:.0f} s)")
 
 

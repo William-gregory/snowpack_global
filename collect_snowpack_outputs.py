@@ -177,7 +177,16 @@ def read_pro(path, freq, ice_density=ICE_DENSITY, split="density"):
 
 
 def _read_job(args):
-    key, paths, names, freq, ice_density, split = args
+    """One column -> (key, DataFrame or None). A malformed file makes the column unread (reported,
+    and it blocks --delete-raw) instead of stopping the whole collection."""
+    try:
+        return _read_column(*args)
+    except Exception as e:
+        print(f"  could not read {args[0]}: {e!r}", flush=True)
+        return args[0], None
+
+
+def _read_column(key, paths, names, freq, ice_density, split):
     smet_names = [n for n in names if n not in PRO_VARS]
     pro_names = [n for n in names if n in PRO_VARS]
     parts = []
@@ -199,7 +208,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("run_dirs", nargs="+", help="run directories (consecutive years in order)")
     p.add_argument("--out", help="output NetCDF (default: <first run dir>/snowpack_<model>.nc)")
-    p.add_argument("--vars", nargs="+", default=DEFAULT_VARS, help="SMET fields to collect")
+    p.add_argument("--vars", nargs="+", default=["all"],
+                   help="variables to collect: 'all' (default: every SMET output field + the .pro snow "
+                        f"variables {sorted(PRO_VARS)}), or a list of names")
+    p.add_argument("--delete-raw", action="store_true",
+                   help="after the NetCDF is written and checked, delete the raw output (.smet/.pro) and "
+                        "forcing (input/*.smet) of the run dirs. Keeps *_final.sno (for --continue-from), "
+                        "columns.csv and logs. Refused while a run is unfinished")
+    p.add_argument("--overwrite", action="store_true", help="replace --out if it already exists")
+    p.add_argument("--force-delete", action="store_true",
+                   help="with --delete-raw: delete even if logs/run_status.txt shows unfinished columns")
     p.add_argument("--freq", choices=["daily", "3h"], default="daily")
     p.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     p.add_argument("--ice-density", type=float, default=ICE_DENSITY,
@@ -229,6 +247,12 @@ def main():
     if by_cat and not all(is_cat) or not by_cat and len(cats) > 1:
         sys.exit(f"run directories mix different column types: {cats}")
     out = a.out or os.path.join(a.run_dirs[0], f"snowpack_{model}.nc")
+    if a.delete_raw and not a.force_delete:
+        unfinished = run_unfinished(a.run_dirs)
+        if unfinished:
+            sys.exit("--delete-raw refused: " + "; ".join(unfinished) + " (wait for the run to finish, or "
+                     "pass --force-delete)")
+    a.vars = resolve_vars(a.vars, cols)
     print(f"{model}: {len(cols)} columns from {len(a.run_dirs)} run dir(s), {len(a.vars)} variables, "
           f"freq={a.freq}", flush=True)
 
@@ -252,6 +276,19 @@ def main():
     times = pd.DatetimeIndex(sorted(set().union(*(d.index for d in data.values()))))
     print(f"  {len(data)}/{len(cols)} columns have output; {len(times)} time steps "
           f"{times[0]} - {times[-1]}", flush=True)
+    for d in a.run_dirs:                                # per run dir, so a missing set shows up
+        ks = [k for k in cols if any(p.startswith(os.path.join(d, "output")) for p in cols[k]["paths"])]
+        print(f"    {d}: {sum(k in data for k in ks)}/{len(ks)} columns collected", flush=True)
+    # columns whose raw files exist but could not be read: never delete those
+    def n_rows(p):
+        if not os.path.exists(p):
+            return 0
+        with open(p) as fh:
+            return sum(1 for l in fh if l[:1].isdigit())
+    unread = [k for k in cols if k not in data and any(n_rows(p) >= 8 for p in cols[k]["paths"])]
+    if unread:
+        print(f"  WARNING: {len(unread)} columns have raw output that could not be read, e.g. {unread[:3]}",
+              flush=True)
 
     # --- grid -------------------------------------------------------------------------------
     cfg = MODELS[model]
@@ -262,8 +299,10 @@ def main():
     ncat = len(cats) if by_cat else 0
     ci = {c: n for n, c in enumerate(cats)}
 
-    if not os.path.exists(os.path.dirname(out)):
+    if os.path.dirname(out) and not os.path.exists(os.path.dirname(out)):
         os.makedirs(os.path.dirname(out))
+    if os.path.exists(out) and not a.overwrite:
+        sys.exit(f"{out} already exists: pass --overwrite to replace it (or choose another --out)")
     nc = netCDF4.Dataset(out, "w", format="NETCDF4")
     nc.createDimension("time", len(times))
     if by_cat:
@@ -344,8 +383,90 @@ def main():
                              "and count warm/briny ice as snow.")
     nc.comment = ("Values are per unit ice area (SNOWPACK columns are 100% ice). "
                   "y/x are the original ocean-grid row/column indices.")
+    written = [v for v in a.vars if v in nc.variables]
     nc.close()
     print(f"-> {out}  ({_time.time() - t0:.0f} s)")
+
+    if a.delete_raw:
+        problems = check_output(out, written, len(times))
+        if unread:
+            problems.append(f"{len(unread)} columns with raw output were not collected (e.g. {unread[:3]})")
+        if problems:
+            sys.exit("raw output NOT deleted: " + "; ".join(problems))
+        delete_raw(a.run_dirs, {k: cols[k] for k in data})      # only columns that are in the NetCDF
+
+
+def resolve_vars(names, cols):
+    """'all' -> every field of the SNOWPACK .smet output (from the first file found) + PRO_VARS."""
+    if "all" not in names:
+        return names
+    fields = []
+    for c in cols.values():
+        for p in c["paths"]:
+            if os.path.exists(p):
+                with open(p) as fh:
+                    for line in fh:
+                        if line.startswith("fields"):
+                            fields = line.split("=", 1)[1].split()[1:]          # drop 'timestamp'
+                            break
+                        if line.startswith("[DATA]"):
+                            break
+            if fields:
+                break
+        if fields:
+            break
+    extra = [n for n in names if n != "all"]
+    out = fields + sorted(PRO_VARS) + extra
+    return list(dict.fromkeys(out))                                         # unique, in order
+
+
+def run_unfinished(run_dirs):
+    """Run dirs whose logs/run_status.txt does not yet list every column of columns.csv."""
+    msgs = []
+    for d in run_dirs:
+        with open(os.path.join(d, "columns.csv")) as fh:
+            n_cols = sum(1 for _ in csv.DictReader(fh))
+        status = os.path.join(d, "logs", "run_status.txt")
+        n_done = sum(1 for l in open(status) if l.strip()) if os.path.exists(status) else None
+        if n_done is None:
+            msgs.append(f"{d}: no logs/run_status.txt")
+        elif n_done < n_cols:
+            msgs.append(f"{d}: {n_done} of {n_cols} columns finished")
+    return msgs
+
+
+def check_output(path, names, n_times):
+    """Reopen the NetCDF: every written variable present, with data, on the full time axis."""
+    problems = []
+    try:
+        with netCDF4.Dataset(path) as nc:
+            if nc.dimensions["time"].size != n_times:
+                problems.append(f"time axis has {nc.dimensions['time'].size} steps, expected {n_times}")
+            for v in names:
+                if v not in nc.variables:
+                    problems.append(f"{v} missing")
+                elif not np.isfinite(nc[v][-1]).any() and not np.isfinite(nc[v][0]).any():
+                    problems.append(f"{v} has no data at the first or last time")
+    except Exception as e:                                                  # unreadable file
+        problems.append(f"cannot read {path}: {e!r}")
+    return problems
+
+
+def delete_raw(run_dirs, cols):
+    """Delete the raw .smet/.pro output and the forcing files of the given (collected) columns only."""
+    targets = []
+    for c in cols.values():
+        for p in c["paths"]:
+            targets += [p, p[:-5] + ".pro"]
+            cell = os.path.basename(p).rsplit("_", 1)[0]                    # <cell>_<exp>.smet
+            targets.append(os.path.join(os.path.dirname(os.path.dirname(p)), "input", cell + ".smet"))
+    freed = n = 0
+    for p in targets:
+        if os.path.isfile(p):
+            freed += os.path.getsize(p)
+            os.remove(p)
+            n += 1
+    print(f"deleted {n} raw files ({freed / 1e9:.1f} GB); kept *_final.sno, columns.csv and logs")
 
 
 if __name__ == "__main__":

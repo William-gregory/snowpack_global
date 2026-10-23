@@ -24,7 +24,7 @@ SNOWPACK is a 1D model, so we can parallelise across Arctic and Antarctic.
 To save the output into a manageable format and allow comparisons back to the original numerical model, we can run the following script which outputs a single netcdf file:
 
     python collect_snowpack_outputs.py runs/eORCA1_snow_1970_N runs/eORCA1_snow_1970_S --out runs/eORCA1_snow_1970/snow_eORCA1_1970.nc \
-            --vars snow_thickness ice_thickness snow_conductivity snow_density
+            --delete-raw
 
 To run the next year, you would then do:
 
@@ -34,5 +34,5 @@ To run the next year, you would then do:
     qsub run_snowpack_N.pbs
     qsub run_snowpack_S.pbs
     python collect_snowpack_outputs.py runs/eORCA1_snow_1971_N runs/eORCA1_snow_1971_S --out runs/eORCA1_snow_1971/snow_eORCA1_1971.nc \
-            --vars snow_thickness ice_thickness snow_conductivity snow_density
+            --delete-raw
     
