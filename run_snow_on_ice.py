@@ -79,6 +79,35 @@ RCND_I = 2.034396                  # NEMO phycst rcnd_i [W m-1 K-1]
 K_MIN_SI3 = 0.10                   # SI3 zkimin
 DEFAULT_K_MODEL = {"eORCA1": "si3_p07", "OM4": "sis2"}
 
+# Surface albedo. NEMO_SI3 needs SNOWPACK patched with nemoSI3Albedo() (snowpackCore/Snowpack.cc):
+# SI3 ice_alb without ponds, with the eORCA1 namalb values (namelist_ice_cfg over _ref) and the
+# fixed cloud fraction over ice (sbc_phy pp_cldf); nn_snwfra = 2 is built in.
+DEFAULT_ALBEDO = {"eORCA1": "NEMO_SI3", "OM4": "LEHNING_2"}
+SI3_ALBEDO = dict(SI3_ALB_SDRY=0.87, SI3_ALB_SMLT=0.75, SI3_ALB_IDRY=0.70, SI3_ALB_IMLT=0.50,
+                  SI3_ALB_HPIV=1.0, SI3_CLOUD_FRA=0.81)
+SI3_PATCH_MARKER = b"SI3_ALB_SDRY"     # string only present in a patched libsnowpack
+
+
+def albedo_ini(albedo):
+    """INI lines for the albedo keys of [SNOWPACKADVANCED]."""
+    if albedo != "NEMO_SI3":
+        return ""
+    return "".join(f"{k} = {v}\n" for k, v in SI3_ALBEDO.items())
+
+
+def snowpack_has_si3(snowpack, libdirs):
+    """True if the SNOWPACK executable or a libsnowpack next to it contains the NEMO_SI3 patch."""
+    cands = [snowpack] + [os.path.join(d, f) for d in libdirs if os.path.isdir(d)
+                          for f in os.listdir(d) if f.startswith("libsnowpack")]
+    for c in cands:
+        try:
+            with open(c, "rb") as fh:
+                if SI3_PATCH_MARKER in fh.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
 
 # Ice-base temperature from sea-surface salinity, as each host model computes it
 #   eORCA1 (SI3): t_bo = eos_fzp(sss_m), TEOS-10 with absolute salinity (ln_teos10 = .true.)
@@ -169,6 +198,20 @@ def flood_snow(snow_rows, fields, hi, rho_i, rho_w):
     return [" ".join(r) for r in rows], removed
 
 
+# Snowfall blown into leads (NEMO SI3 ice_thd_snwblow): of the snowfall over a grid cell, the
+# fraction 1 - (1 - A)^rn_snwblow lands on the ice (A = ice concentration); per unit ice area that
+# is a factor (1 - (1 - A)^rn_snwblow) / A on the snowfall. SIS2 has no equivalent (exponent 1).
+SNWBLOW_DEFAULT = {"eORCA1": 0.66, "OM4": 1.0}
+
+
+def snow_on_ice_factor(conc, snwblow):
+    """Per-ice-area snowfall factor (1 - (1 - A)^snwblow) / A; 1 where there is no ice."""
+    a = np.clip(np.nan_to_num(np.asarray(conc, dtype=np.float64), nan=0.0), 0.0, 1.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        fac = (1.0 - (1.0 - a) ** snwblow) / a
+    return np.where(a > 1e-6, np.minimum(fac, 1.0), 1.0)
+
+
 def k_ice_snowpack(t_k):
     """SNOWPACK's pure-ice conductivity, SnLaws::conductivity_ice [W m-1 K-1]."""
     return 0.4685 + 488.19 / t_k
@@ -187,8 +230,9 @@ def host_k(model, t_c, sal, ki):
         raise ValueError(model)
     return max(k, K_MIN_SI3)
 
-FIELDS = ["TA", "RH", "VW", "DW", "ISWR", "ILWR", "PSUM", "PSUM_PH", "P", "TSG"]
-FMT = " ".join(["%s", "%.2f", "%.3f", "%.2f", "%.0f", "%.1f", "%.1f", "%.4f", "%.3f", "%.0f", "%.2f"])
+# VW_DRIFT (= VW) is the wind SNOWPACK's snow drift uses; without it SNOW_EROSION silently does nothing
+FIELDS = ["TA", "RH", "VW", "VW_DRIFT", "DW", "ISWR", "ILWR", "PSUM", "PSUM_PH", "P", "TSG"]
+FMT = " ".join(["%s", "%.2f", "%.3f", "%.2f", "%.2f", "%.0f", "%.1f", "%.1f", "%.4f", "%.3f", "%.0f", "%.2f"])
 SNO_FIELDS = ("timestamp Layer_Thick T Vol_Frac_I Vol_Frac_W Vol_Frac_V Vol_Frac_S Rho_S Conduc_S "
               "HeatCapac_S rg rb dd sp mk mass_hoar ne CDot metamo").split()
 OLD_DATE = "1900-01-01T00:00"      # deposition date of slab layers (must not be younger than snow)
@@ -268,8 +312,9 @@ VARIANT = DEFAULT
 SOIL_THERMAL_CONDUCTIVITY = RAW  ; slab conductivity = matrix + ice fraction * k_ice(T)
 ADJUST_HEIGHT_OF_METEO_VALUES = FALSE
 ADJUST_HEIGHT_OF_WIND_VALUE = FALSE
-SNOW_EROSION = NONE
-WIND_SCALING_FACTOR = 1.0
+SNOW_EROSION = {erosion}          ; NONE | REDEPOSIT (wind-packs drifted snow in place) | FREE (removes it)
+ALBEDO_PARAMETERIZATION = {albedo}
+{albedo_keys}WIND_SCALING_FACTOR = 1.0
 NUMBER_SLOPES = 1
 PERP_TO_SLOPE = FALSE
 ALLOW_ADAPTIVE_TIMESTEPPING = TRUE
@@ -582,7 +627,8 @@ def run_column(c):
     state_dir = os.path.join(out, "state")
     ini = os.path.join(work, "io.ini")
     with open(ini, "w") as fh:                         # forcing is read per segment from <work>
-        fh.write(INI.format(inp=work, state=state_dir, work=work, buffer=c["update_days"] + 3))
+        fh.write(INI.format(inp=work, state=state_dir, work=work, buffer=c["update_days"] + 3,
+                            erosion=c["erosion"], albedo=c["albedo"], albedo_keys=albedo_ini(c["albedo"])))
     f_head, f_rows = read_forcing(os.path.join(out, "input", cell + ".smet"))
     held = 0.0                                         # snowfall SNOWPACK has not yet added (kg m-2)
     env = dict(os.environ, CELL=cell, HEMI=c["hemi"], **c["libenv"])
@@ -724,6 +770,20 @@ def main():
                    help="restart interval [days]: the slab is rebuilt with the host's ice thickness")
     p.add_argument("--min-conc", type=float, default=0.15, help="host concentration that counts as ice")
     p.add_argument("--min-thick", type=float, default=0.05, help="minimum slab thickness [m]")
+    p.add_argument("--snwblow", type=float, default=None,
+                   help="snowfall blown into leads, as NEMO SI3: the fraction of the cell's snowfall reaching "
+                        "the ice is 1-(1-A)^snwblow, i.e. per unit ice area x (1-(1-A)^snwblow)/A, with A the "
+                        "host's daily concentration. Default: 0.66 (rn_snwblow) for eORCA1, 1 (no loss, as "
+                        "SIS2) for OM4. 1 switches it off")
+    p.add_argument("--snow-erosion", choices=["NONE", "REDEPOSIT", "FREE"], default="NONE",
+                   help="SNOWPACK wind erosion. REDEPOSIT: drifted snow is put back on the column at a "
+                        "wind-packed density (mass kept, denser snow). FREE: eroded snow is removed, at a rate "
+                        "set by SNOWPACK's alpine 70 m slope length (not physical for sea ice)")
+    p.add_argument("--albedo", choices=["auto", "NEMO_SI3", "LEHNING_2"], default="auto",
+                   help="snow/ice surface albedo. NEMO_SI3: SI3's scheme (dry 0.87 / melting 0.75 snow, "
+                        "blended with the ice albedo under thin snow; needs the patched SNOWPACK). "
+                        "LEHNING_2: SNOWPACK's alpine statistical model. auto: NEMO_SI3 for eORCA1, "
+                        "LEHNING_2 for OM4")
     p.add_argument("--no-flooding", action="store_true",
                    help="do not remove flooded snow (by default, at each restart snow that would push the "
                         "host's ice below the waterline is removed, as the hosts turn it into snow-ice)")
@@ -896,6 +956,7 @@ def main():
     for n, t in enumerate(stamps):
         tsg[n] = tb_all[day_of.get((t.year, t.month, t.day), 0)] + 273.15
     f["TSG"] = tsg
+    f["VW_DRIFT"] = f["VW"]
     pads = [stamps[0] - dt.timedelta(seconds=k * DT_JRA) for k in (2, 1)]
     tstr = [t.strftime("%Y-%m-%dT%H:%M") for t in pads + stamps]
     for k in f:
@@ -904,6 +965,11 @@ def main():
     day_start = [dt.datetime(*d).strftime("%Y-%m-%dT%H:%M") for d in dates]
     stamp_idx = {t.strftime("%Y-%m-%dT%H:%M"): n + 2 for n, t in enumerate(stamps)}
     last_stamp = stamps[-1].strftime("%Y-%m-%dT%H:%M")
+    # host day of each forcing row's precipitation interval (t - 3 h, t] (centre at t - 1.5 h)
+    mid = [t - dt.timedelta(minutes=90) for t in pads + stamps]
+    precip_day = np.array([day_of.get((t.year, t.month, t.day), 0) for t in mid])
+    snwblow = SNWBLOW_DEFAULT[a.model] if a.snwblow is None else a.snwblow
+    print(f"snowfall blown into leads: " + (f"NEMO-style, rn_snwblow = {snwblow}" if snwblow < 1 else "none"))
 
     # --- inputs per cell -----------------------------------------------------------------
     print("writing forcing ...", flush=True)
@@ -911,6 +977,13 @@ def main():
     bindir = os.path.dirname(snowpack)
     libs = ":".join([bindir, os.path.join(os.path.dirname(bindir), "lib"),
                      os.path.join(ROOT, "meteoio/lib"), os.path.join(ROOT, "snowpack/lib")])
+    albedo = DEFAULT_ALBEDO[a.model] if a.albedo == "auto" else a.albedo
+    if albedo == "NEMO_SI3" and not snowpack_has_si3(snowpack, libs.split(":")):
+        sys.exit(f"--albedo NEMO_SI3 needs SNOWPACK with the nemoSI3Albedo patch, not found in {snowpack} "
+                 "or its libsnowpack (rebuild SNOWPACK after patching snowpackCore/Snowpack.cc), "
+                 "or use --albedo LEHNING_2")
+    print(f"albedo: {albedo}" + (" (" + ", ".join(f"{k}={v}" for k, v in SI3_ALBEDO.items()) + ")"
+                                 if albedo == "NEMO_SI3" else ""))
     libenv = {"LD_LIBRARY_PATH": libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""),
               "DYLD_LIBRARY_PATH": libs + ":" + os.environ.get("DYLD_LIBRARY_PATH", "")}
     jobs, rows = [], []
@@ -921,8 +994,19 @@ def main():
         if not np.isfinite(f["TA"][:, n]).all():
             print(f"  {cell}: missing forcing, skipped")
             continue
-        data = np.where(np.isfinite(np.stack([f[k][:, n] for k in FIELDS], 1)),
-                        np.stack([f[k][:, n] for k in FIELDS], 1), NODATA)
+        col = {k: f[k][:, n].astype(np.float64) for k in FIELDS}
+        blown = 0.0
+        if snwblow < 1:                                # NEMO-style snowfall loss into leads
+            fac = snow_on_ice_factor(host["siconc"][precip_day, j, i], snwblow)
+            psum, ph = np.maximum(col["PSUM"], 0.0), np.clip(col["PSUM_PH"], 0.0, 1.0)
+            rain, snow = psum * ph, psum * (1.0 - ph)
+            new = rain + snow * fac
+            col["PSUM"] = new
+            col["PSUM_PH"] = np.where(new > 0, rain / np.where(new > 0, new, 1.0), ph)
+            tot = np.nansum(snow)
+            blown = 1.0 - np.nansum(snow * fac) / tot if tot > 0 else 0.0
+        stack = np.stack([col[k] for k in FIELDS], 1)
+        data = np.where(np.isfinite(stack), stack, NODATA)
         with open(os.path.join(out, "input", cell + ".smet"), "w") as fh:
             fh.write("SMET 1.1 ASCII\n[HEADER]\n"
                      f"station_id   = {cell}\nstation_name = {cell}\nlatitude     = {lat:.5f}\n"
@@ -950,21 +1034,23 @@ def main():
                          hi=hi, hs=host["sisnthick"][:, j, i], tb=tb_all[:, n] + 273.15, ta=ta_day,
                          min_thick=a.min_thick, init_snow=a.init_snow == "host", carry=carry,
                          flooding=not a.no_flooding, rho_iw=HOST_DENSITIES[a.model],
-                         k_model=k_model, ki=a.ki, update_days=a.update_days,
+                         k_model=k_model, ki=a.ki, update_days=a.update_days, erosion=a.snow_erosion, albedo=albedo,
                          sal=(np.where(np.isfinite(host["sisali"][:, j, i]), host["sisali"][:, j, i],
                                        a.ice_salinity) if has_sal else np.full(len(dates), a.ice_salinity)),
                          carry_ok=carry_ok, ends_with_ice=bool(ice[-1])))
         rows.append([cell, cell, "snow", "N" if lat > 0 else "S", j, i, f"{lat:.4f}", f"{lon:.4f}",
                      f"{c_ice[0]:.4f}", f"{np.nan_to_num(hi[0]):.4f}",
-                     f"{np.nan_to_num(host['sisnthick'][0, j, i]):.4f}", int(ice.sum()), len(segs)])
+                     f"{np.nan_to_num(host['sisnthick'][0, j, i]):.4f}", int(ice.sum()), len(segs),
+                     f"{blown:.4f}"])
     with open(os.path.join(out, "columns.csv"), "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["sno", "cell", "exp", "hemi", "j", "i", "lat", "lon", "conc", "h_ice", "h_snow",
-                    "ice_days", "segments"])
+                    "ice_days", "segments", "snowfall_blown_frac"])
         w.writerows(rows)
     with open(os.path.join(out, "io_template.ini"), "w") as fh:
         fh.write(INI.format(inp="<work>", state=os.path.join(out, "state"), work="<work>",
-                           buffer=a.update_days + 3))
+                           buffer=a.update_days + 3, erosion=a.snow_erosion,
+                           albedo=albedo, albedo_keys=albedo_ini(albedo)))
     print(f"  {len(jobs)} columns, {sum(len(jb['segments']) for jb in jobs)} segments "
           f"({_time.time() - t_start:.0f} s)", flush=True)
 
