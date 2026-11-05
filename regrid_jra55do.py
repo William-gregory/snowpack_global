@@ -65,8 +65,7 @@ MODELS = {
     "OM4": dict(
         grid="/data/users/william.gregory.ext/OM4_1deg_JRA55_spinup/history/ice.static.nc",
         lon="GEOLON", lat="GEOLAT",
-        ice="/data/users/william.gregory.ext/OM4_1deg_JRA55_reference/history/{year}0101.nc.tar",
-        ice_member="{year}0101.ice_daily.nc",
+        ice="/data/users/william.gregory.ext/OM4_1deg_JRA55_reference/history/{year}0101.ice_daily.nc",
         restart="/data/users/william.gregory.ext/OM4_1deg_JRA55_spinup/restart/{year}0101.tar",
         restart_member="ice_model.res.nc",
     ),

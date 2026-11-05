@@ -19,7 +19,7 @@ SNOWPACK=/data/users/william.gregory.ext/snowpack_global/snowpack/bin/snowpack
 export LD_LIBRARY_PATH=$(dirname $SNOWPACK)/../lib:$LD_LIBRARY_PATH
 export OMP_NUM_THREADS=1          # one thread per worker process
 
-YEAR=1970
+YEAR=1973
 cd /data/users/william.gregory.ext/snowpack_global
 echo "started: $(date) on $(hostname)"
 

@@ -14,7 +14,9 @@ The host model decides where and when there is ice, and how thick it is:
   * when the host concentration drops below --min-conc the column ends (its snow is
     discarded); when the host refreezes it starts again from the host state (slab of
     sithick, snow of sisnthick unless --init-snow none);
-  * if a segment fails, the column restarts from the host state at the next segment.
+  * if a segment fails, the column restarts from the host state at the next segment;
+  * with --transport, the host's monthly-mean snow transport is added or removed at each restart
+    by scaling all snow layers (see transport_snow).
 
 Ice-base temperature (in this order): the daily host field 'sitempbot' if the ice files contain
 it (K or degC); else the freezing point of the daily sea-surface salinity, computed as the host
@@ -83,7 +85,7 @@ DEFAULT_K_MODEL = {"eORCA1": "si3_p07", "OM4": "sis2"}
 # SI3 ice_alb without ponds, with the eORCA1 namalb values (namelist_ice_cfg over _ref) and the
 # fixed cloud fraction over ice (sbc_phy pp_cldf); nn_snwfra = 2 is built in.
 DEFAULT_ALBEDO = {"eORCA1": "NEMO_SI3", "OM4": "LEHNING_2"}
-SI3_ALBEDO = dict(SI3_ALB_SDRY=0.87, SI3_ALB_SMLT=0.75, SI3_ALB_IDRY=0.70, SI3_ALB_IMLT=0.50,
+SI3_ALBEDO = dict(SI3_ALB_SDRY=0.87, SI3_ALB_SMLT=0.65, SI3_ALB_IDRY=0.70, SI3_ALB_IMLT=0.50,
                   SI3_ALB_HPIV=1.0, SI3_CLOUD_FRA=0.81)
 SI3_PATCH_MARKER = b"SI3_ALB_SDRY"     # string only present in a patched libsnowpack
 
@@ -196,6 +198,83 @@ def flood_snow(snow_rows, fields, hi, rho_i, rho_w):
             removed += excess
             excess = 0.0
     return [" ".join(r) for r in rows], removed
+
+
+# Host snow transport (--transport): names of the monthly-mean fields, per model:
+# (snow mass tendency from dynamics [kg m-2 s-1], concentration tendencies from dynamics and
+#  thermodynamics [s-1], cell-mean snow mass [kg m-2], concentration). Positive tendencies are gains.
+# SI3 dmsdyn includes the snow lost by ridging; XPRTs is the SIS2 transport convergence. The third
+# field gives the new-ice area: SI3 afxthd is the net of growth and melt, SIS2 LSRCc is the growth
+# only (split from melt at each slow step, so more exact than a monthly max(afxthd, 0)).
+TRANSPORT_VARS = {"eORCA1": ("dmsdyn", "afxdyn", "afxthd", "sisnmass", "siconc"),
+                  "OM4": ("XPRTs", "XPRTc", "LSRCc", "sisnmass", "siconc")}
+TRANSPORT_MIN_LAYER = 0.0025       # m: thinner scaled layers are dropped (as in flood_snow)
+TRANSPORT_F_MAX = 2.0              # largest scaling of a pack in one restart (the rest is carried over)
+TRANSPORT_MIN_MASS = 1.0           # kg m-2: gains onto less snow than this become new layers, not scaling
+
+
+def read_transport(cfg, model, years, dates, min_conc, shape):
+    """Host snow transport per unit ice area, from monthly means: ds/dt = (T_m - s (T_a + N)) / a, with
+    s = m / a; zero where a < min_conc. N = max(third field, 0) is the new ice in leads, which dilutes
+    the snow and balances ridging's area loss; lateral melt (negative) is left out because it removes
+    its snow too. Returns ([month, j, i] kg m-2 s-1, month index of each day)."""
+    tm, ta, th, ms, ac = TRANSPORT_VARS[model]
+    rates, months = [], {}
+    for y in years:
+        path = model_file(cfg, "transport", y)
+        if not os.path.exists(path):
+            sys.exit(f"--transport: missing {path} (set the path with --transport-file)")
+        with xr.open_dataset(path, **CFTIME_KW) as d:
+            miss = [v for v in (tm, ta, th, ms, ac) if v not in d]
+            if miss:
+                sys.exit(f"--transport: {path} has no {', '.join(miss)}")
+            tdim = d[ac].dims[0]
+            tname = "time_counter" if "time_counter" in d.coords else tdim
+            for t in d[tname].values:
+                months[(t.year, t.month)] = len(months)
+            T_m, T_a, T_h, m, a = (np.nan_to_num(d[v].values.astype(np.float64), nan=0.0)
+                                   for v in (tm, ta, th, ms, ac))
+        if a.shape[1:] != tuple(shape):
+            sys.exit(f"--transport: {path} is on a {a.shape[1:]} grid, the daily ice files on {tuple(shape)}")
+        ok = a >= min_conc
+        safe = np.where(ok, a, 1.0)
+        rates.append(np.where(ok, (T_m - m / safe * (T_a + np.maximum(T_h, 0.0))) / safe, 0.0))
+    if sum(len(r) for r in rates) != len(months):
+        sys.exit("--transport: the monthly files have more than one time per calendar month")
+    try:
+        month_of = np.array([months[(d[0], d[1])] for d in dates])
+    except KeyError as e:
+        sys.exit(f"--transport: no monthly mean for {e.args[0]}")
+    return np.concatenate(rates), month_of
+
+
+def transport_snow(snow_rows, fields, dm, t_bottom, t_surf, date):
+    """Add dm [kg m-2 per unit ice area] of transported snow to a .sno snow pack (rows: bottom -> top).
+    The whole column moves with the ice, so all layers are scaled, which keeps their density and
+    grain properties. A gain onto (nearly) bare ice is added as new layers of snow_layers().
+    Returns (new rows, applied mass change, mass before)."""
+    iL, iI, iW = fields.index("Layer_Thick"), fields.index("Vol_Frac_I"), fields.index("Vol_Frac_W")
+    rows = [r.split() for r in snow_rows]
+    masses = [float(r[iL]) * (RHO_ICE * float(r[iI]) + RHO_W_SNP * float(r[iW])) for r in rows]
+    before = sum(masses)
+    if dm > 0 and before < TRANSPORT_MIN_MASS:
+        new = snow_layers(dm / SNOW_RHO, t_bottom, t_surf, date)
+        if not new:                                    # too little for a layer: carried over by the caller
+            return snow_rows, 0.0, before
+        added = sum(r["Layer_Thick"] * SNOW_RHO for r in new)
+        return snow_rows + [fmt_row(r, fields) for r in new], added, before
+    if before <= 0 or dm == 0:
+        return snow_rows, 0.0, before
+    f = min(max(1.0 + dm / before, 0.0), TRANSPORT_F_MAX)
+    kept, after = [], 0.0
+    for r, mass in zip(rows, masses):
+        thick = float(r[iL]) * f
+        if thick < TRANSPORT_MIN_LAYER:
+            continue
+        r[iL] = f"{thick:.6f}"
+        kept.append(" ".join(r))
+        after += mass * f
+    return kept, after - before, before
 
 
 # Snowfall blown into leads (NEMO SI3 ice_thd_snwblow): of the snowfall over a grid cell, the
@@ -639,10 +718,19 @@ def run_column(c):
         if os.path.exists(p):
             os.remove(p)
     seg_smet, seg_pro, seg_sno = (os.path.join(work, f"{cell}_seg.{e}") for e in ("smet", "pro", "sno"))
-    st = dict(segments=0, failures=0, overheat_steps=0, restarts_from_host=0, flooded_kg_m2=0.0, flood_events=0)
+    st = dict(segments=0, failures=0, overheat_steps=0, restarts_from_host=0, flooded_kg_m2=0.0, flood_events=0,
+              transport_gain_kg_m2=0.0, transport_loss_kg_m2=0.0, transport_unmet_loss_kg_m2=0.0)
     last_smet = last_pro = None
     carried = c["carry"]                               # state from --continue-from, or None
+    dsdt = c["dsdt"]                                   # host snow transport per day, or None
+    pending = 0.0                                      # transported gain not yet added (kg m-2)
+    tlog = None
+    if dsdt is not None:
+        tlog = open(os.path.join(out, "logs", f"{cell}_transport.csv"), "w")
+        tlog.write("t0,t1,requested_kg_m2,applied_kg_m2,snow_mass_before_kg_m2\n")
     for (d0, t0, t1, new_period) in c["segments"]:
+        # transport over this segment, applied at its start (all at once: SNOWPACK has no mass tendency)
+        seg_dm = 86400.0 * float(dsdt[d0:d0 + c["update_days"]].sum()) if dsdt is not None else 0.0
         hi = max(c["hi"][d0], c["min_thick"])
         tb = c["tb"][d0]
         kt = None
@@ -657,15 +745,30 @@ def run_column(c):
             hdr, fields, prof, snow_rows = carried
             t_top = prof[0][1] if prof else c["ta"][d0]
             slab = slab_layers(hi, t_top, tb, prof, kt)
+            n_snow = len(snow_rows)
+            if dsdt is not None:                       # before flooding, which depends on the snow mass
+                request = pending + seg_dm
+                snow_rows, applied, before = transport_snow(snow_rows, fields, request, t_top,
+                                                            min(c["ta"][d0], 273.15), t0)
+                # a gain that did not fit is carried over; a loss beyond the snow available is not
+                pending = max(request - applied, 0.0)
+                if applied > 0:
+                    st["transport_gain_kg_m2"] += applied
+                else:
+                    st["transport_loss_kg_m2"] -= applied
+                if request < applied:
+                    st["transport_unmet_loss_kg_m2"] += applied - request
+                tlog.write(f"{t0},{t1},{request:.4f},{applied:.4f},{before:.4f}\n")
             if c["flooding"]:
                 snow_rows, removed = flood_snow(snow_rows, fields, hi, *c["rho_iw"])
                 if removed > 0:
                     st["flooded_kg_m2"] += removed
                     st["flood_events"] += 1
-                    n_el = len(slab) + len(snow_rows)          # keep header indices within the column
-                    hdr = [re.sub(r"(ErosionLevel\s*=\s*)(\d+)",
-                                  lambda m: m.group(1) + str(min(int(m.group(2)), max(n_el - 1, 0))), h)
-                           for h in hdr]
+            if len(snow_rows) != n_snow:
+                n_el = len(slab) + len(snow_rows)              # keep header indices within the column
+                hdr = [re.sub(r"(ErosionLevel\s*=\s*)(\d+)",
+                              lambda m: m.group(1) + str(min(int(m.group(2)), max(n_el - 1, 0))), h)
+                       for h in hdr]
             write_sno(os.path.join(state_dir, cell + ".sno"), cell, c["lat"], c["lon"], t0, slab,
                       snow_rows, fields, hdr)
         else:
@@ -677,6 +780,9 @@ def run_column(c):
                       slab_layers(hi, t_int, tb, k_target=kt), snow_layers(hs, t_int, t_surf, t0))
             st["restarts_from_host"] += 1
             held = 0.0
+            pending = seg_dm                           # starts from the host: apply this segment's transport at the next
+            if tlog:
+                tlog.write(f"{t0},{t1},{seg_dm:.4f},0.0000,{hs * SNOW_RHO:.4f}\n")
         for p in (seg_smet, seg_pro, seg_sno):
             if os.path.exists(p):
                 os.remove(p)
@@ -710,6 +816,8 @@ def run_column(c):
             fh.write(src.read())
     shutil.rmtree(work, ignore_errors=True)            # this column's scratch folder only
     log.close()
+    if tlog:
+        tlog.close()
     st["cell"] = cell
     return st
 
@@ -775,6 +883,10 @@ def main():
                         "the ice is 1-(1-A)^snwblow, i.e. per unit ice area x (1-(1-A)^snwblow)/A, with A the "
                         "host's daily concentration. Default: 0.66 (rn_snwblow) for eORCA1, 1 (no loss, as "
                         "SIS2) for OM4. 1 switches it off")
+    p.add_argument("--no-rain", action="store_true",
+                   help="remove rain from the forcing: it passes straight through snow and ice to the ocean, "
+                        "adding neither mass nor heat to the snow (as in SI3 and SIS2). Default: SNOWPACK "
+                        "takes rain into the snow pack")
     p.add_argument("--snow-erosion", choices=["NONE", "REDEPOSIT", "FREE"], default="NONE",
                    help="SNOWPACK wind erosion. REDEPOSIT: drifted snow is put back on the column at a "
                         "wind-packed density (mass kept, denser snow). FREE: eroded snow is removed, at a rate "
@@ -787,6 +899,13 @@ def main():
     p.add_argument("--no-flooding", action="store_true",
                    help="do not remove flooded snow (by default, at each restart snow that would push the "
                         "host's ice below the waterline is removed, as the hosts turn it into snow-ice)")
+    p.add_argument("--transport", action="store_true",
+                   help="apply the host's monthly-mean snow transport at each restart, per unit ice area "
+                        "(eORCA1: dmsdyn, afxdyn, afxthd; OM4: XPRTs, XPRTc, LSRCc; both with sisnmass, "
+                        "siconc). Each month's tendency is spread evenly over its days. Logged in "
+                        "logs/<cell>_transport.csv")
+    p.add_argument("--transport-file", help="monthly host ice output (may contain {year}); default: the daily "
+                                            "ice file with _1d_ -> _1m_ (eORCA1) or ice_daily -> ice_month (OM4)")
     p.add_argument("--init-snow", choices=["host", "none"], default="host",
                    help="snow at the start of an ice period: host sisnthick, or none")
     p.add_argument("--ice-k", choices=["auto", "sis2", "si3_p07", "si3_u64", "snowpack"], default="auto",
@@ -902,6 +1021,14 @@ def main():
         if len(host[k]):
             host[k] = host[k][keep]
     print(f"ice-base temperature: {tb_source}")
+    transport, month_of = None, None
+    if a.transport:
+        if a.model == "eORCA1":
+            cfg["transport"] = a.transport_file or cfg["ice"].replace("_1d_", "_1m_")
+        elif a.model == "OM4":
+            cfg["transport"] = a.transport_file or cfg["ice"].replace("ice_daily", "ice_month")
+        transport, month_of = read_transport(cfg, a.model, years, dates, a.min_conc, host["siconc"].shape[1:])
+        print(f"snow transport: monthly {', '.join(TRANSPORT_VARS[a.model][:3])}, applied per unit ice area at restarts")
 
     conc = np.nan_to_num(host["siconc"], nan=0.0)
     ice_any = (conc >= a.min_conc).any(axis=0) & np.isfinite(host["siconc"][0])
@@ -970,6 +1097,7 @@ def main():
     precip_day = np.array([day_of.get((t.year, t.month, t.day), 0) for t in mid])
     snwblow = SNWBLOW_DEFAULT[a.model] if a.snwblow is None else a.snwblow
     print(f"snowfall blown into leads: " + (f"NEMO-style, rn_snwblow = {snwblow}" if snwblow < 1 else "none"))
+    print("rain: " + ("removed from the forcing (--no-rain)" if a.no_rain else "enters the snow pack"))
 
     # --- inputs per cell -----------------------------------------------------------------
     print("writing forcing ...", flush=True)
@@ -996,13 +1124,17 @@ def main():
             continue
         col = {k: f[k][:, n].astype(np.float64) for k in FIELDS}
         blown = 0.0
-        if snwblow < 1:                                # NEMO-style snowfall loss into leads
+        if snwblow < 1 or a.no_rain:                   # snowfall loss into leads; rain to the ocean
             fac = snow_on_ice_factor(host["siconc"][precip_day, j, i], snwblow)
             psum, ph = np.maximum(col["PSUM"], 0.0), np.clip(col["PSUM_PH"], 0.0, 1.0)
             rain, snow = psum * ph, psum * (1.0 - ph)
+            if a.no_rain:
+                rain = np.where(np.isfinite(rain), 0.0, rain)
             new = rain + snow * fac
             col["PSUM"] = new
             col["PSUM_PH"] = np.where(new > 0, rain / np.where(new > 0, new, 1.0), ph)
+            if a.no_rain:                              # also dry rows: PSUM_PH is resampled to the nearest row
+                col["PSUM_PH"] = np.where(np.isfinite(col["PSUM_PH"]), 0.0, col["PSUM_PH"])
             tot = np.nansum(snow)
             blown = 1.0 - np.nansum(snow * fac) / tot if tot > 0 else 0.0
         stack = np.stack([col[k] for k in FIELDS], 1)
@@ -1034,6 +1166,7 @@ def main():
                          hi=hi, hs=host["sisnthick"][:, j, i], tb=tb_all[:, n] + 273.15, ta=ta_day,
                          min_thick=a.min_thick, init_snow=a.init_snow == "host", carry=carry,
                          flooding=not a.no_flooding, rho_iw=HOST_DENSITIES[a.model],
+                         dsdt=None if transport is None else transport[month_of, j, i] * ice,
                          k_model=k_model, ki=a.ki, update_days=a.update_days, erosion=a.snow_erosion, albedo=albedo,
                          sal=(np.where(np.isfinite(host["sisali"][:, j, i]), host["sisali"][:, j, i],
                                        a.ice_salinity) if has_sal else np.full(len(dates), a.ice_salinity)),
@@ -1075,7 +1208,8 @@ def main():
     status.close()
     with open(os.path.join(out, "logs", "column_stats.csv"), "w", newline="") as fh:
         w = csv.DictWriter(fh, ["cell", "segments", "failures", "restarts_from_host", "overheat_steps",
-                                "flooded_kg_m2", "flood_events"])
+                                "flooded_kg_m2", "flood_events", "transport_gain_kg_m2",
+                                "transport_loss_kg_m2", "transport_unmet_loss_kg_m2"])
         w.writeheader()
         w.writerows(stats)
     nf = sum(s["failures"] != 0 for s in stats)
