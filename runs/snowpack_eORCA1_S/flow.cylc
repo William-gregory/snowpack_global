@@ -1,0 +1,102 @@
+#!Jinja2
+# Cylc 8 workflow: SNOWPACK on eORCA1 sea ice for one hemisphere, one cycle point per year.
+# This file differs from the other hemisphere's only in the HEMI line below.
+#
+# Each year: regrid the JRA55-do forcing into this hemisphere's own folder, run SNOWPACK
+# (continuing from the previous year), collect to NetCDF, then delete that year's forcing.
+#
+# Run from the Cylc server (ssh monsooncylc, or lander1 -> cazccylc1):
+#   cylc vip <path to this directory>
+# To resume part-way through (e.g. 1970-1972 already done):
+#   cylc vip <path to this directory> --start-cycle-point=1973
+
+{% set HEMI = "S" %}
+{% set FIRST_YEAR = 1970 %}
+{% set LAST_YEAR = 2023 %}
+{% set RUN_DIR = "/data/users/william.gregory.ext/snowpack_global" %}
+{% set SNOWPACK = RUN_DIR + "/snowpack/bin/snowpack" %}
+{% set JRA_MASK = "Data/misc/sftof_input4MIPs_atmosphericState_OMIP_MRI-JRA55-do-1-6-0_gr.nc" %}
+{# Each hemisphere has its own forcing folder: the two workflows run at the same time, and
+   one workflow's cleanup must not delete files the other is still reading. #}
+{% set ATM_DIR = "Data/Atm/eORCA1_" + HEMI %}
+
+[scheduler]
+    allow implicit tasks = False
+    cycle point format = CCYY
+
+[scheduling]
+    initial cycle point = {{ FIRST_YEAR }}
+    final cycle point = {{ LAST_YEAR }}
+    [[graph]]
+        P1Y = """
+            cleanup[-P1Y] => regrid => run_snowpack
+            run_snowpack[-P1Y] => run_snowpack
+            run_snowpack => collect => cleanup
+        """
+
+[runtime]
+    [[SNOWPACK_JOB]]
+        platform = ex
+        pre-script = """
+            # conda's scripts use unset variables, and Cylc jobs treat those as errors
+            set +u
+            source /common/metoffice/miniconda3/etc/profile.d/conda.sh
+            conda activate dampen
+            set -u
+            export LD_LIBRARY_PATH=$(dirname {{ SNOWPACK }})/../lib:${LD_LIBRARY_PATH:-}
+            export OMP_NUM_THREADS=1          # one thread per worker process
+            YEAR=$CYLC_TASK_CYCLE_POINT
+            cd {{ RUN_DIR }}
+            echo "started: $(date) on $(hostname)"
+        """
+        post-script = echo "finished: $(date)"
+        [[[directives]]]
+            -q = collab
+            -l select = 1:ncpus=128:mem=200gb
+            -M = william.gregory@ucl.ac.uk
+            -m = a
+
+    [[regrid]]
+        inherit = SNOWPACK_JOB
+        script = """
+            python regrid_jra55do.py --model eORCA1 --years $YEAR --out-dir {{ ATM_DIR }} \
+                --jra-mask {{ JRA_MASK }}
+        """
+        execution time limit = PT1H
+        execution retry delays = PT10M
+
+    # No automatic retry: a retry restarts the whole year, so a run that hits the time limit
+    # would just time out again. This is already the 3-hour maximum, so reduce the work first.
+    [[run_snowpack]]
+        inherit = SNOWPACK_JOB
+        script = """
+            PREV=""
+            if [ "$YEAR" -gt {{ FIRST_YEAR }} ]; then
+                PREV="--continue-from runs/eORCA1_snow_$((YEAR - 1))_{{ HEMI }}"
+            fi
+            python -u run_snow_on_ice.py --model eORCA1 --years $YEAR --update-days 1 \
+                --hemisphere {{ HEMI }} --transport $PREV --workers 120 --snowpack {{ SNOWPACK }} \
+                --atm-dir {{ ATM_DIR }} --work-dir ${TMPDIR:-/tmp}/work_{{ HEMI }} \
+                --out-dir runs/eORCA1_snow_${YEAR}_{{ HEMI }}
+        """
+        execution time limit = PT3H                  # the maximum job time on Monsoon
+
+    # No automatic retry: --delete-raw removes the raw output, and the collector refuses to
+    # replace an existing NetCDF, so check what went wrong before re-triggering this by hand.
+    [[collect]]
+        inherit = SNOWPACK_JOB
+        script = """
+            python collect_snowpack_outputs.py runs/eORCA1_snow_${YEAR}_{{ HEMI }} \
+                --out runs/eORCA1_snow_${YEAR}_{{ HEMI }}/snow_eORCA1_${YEAR}_{{ HEMI }}.nc --delete-raw
+        """
+        execution time limit = PT1H
+
+    [[cleanup]]
+        platform = ex
+        script = rm -f {{ RUN_DIR }}/{{ ATM_DIR }}/*_JRA55do_on_eORCA1_${CYLC_TASK_CYCLE_POINT}.nc
+        execution time limit = PT10M
+        [[[directives]]]
+            -q = collab
+            -l select = 1:ncpus=1:mem=1gb
+            -M = william.gregory@ucl.ac.uk
+            -m = a

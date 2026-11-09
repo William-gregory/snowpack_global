@@ -85,7 +85,7 @@ DEFAULT_K_MODEL = {"eORCA1": "si3_p07", "OM4": "sis2"}
 # SI3 ice_alb without ponds, with the eORCA1 namalb values (namelist_ice_cfg over _ref) and the
 # fixed cloud fraction over ice (sbc_phy pp_cldf); nn_snwfra = 2 is built in.
 DEFAULT_ALBEDO = {"eORCA1": "NEMO_SI3", "OM4": "LEHNING_2"}
-SI3_ALBEDO = dict(SI3_ALB_SDRY=0.87, SI3_ALB_SMLT=0.65, SI3_ALB_IDRY=0.70, SI3_ALB_IMLT=0.50,
+SI3_ALBEDO = dict(SI3_ALB_SDRY=0.87, SI3_ALB_SMLT=0.67, SI3_ALB_IDRY=0.70, SI3_ALB_IMLT=0.50,
                   SI3_ALB_HPIV=1.0, SI3_CLOUD_FRA=0.81)
 SI3_PATCH_MARKER = b"SI3_ALB_SDRY"     # string only present in a patched libsnowpack
 
